@@ -14,6 +14,7 @@ import {
   createTask,
   updateProfile,
 } from "@/app/actions";
+import { parseTagList } from "@/components/tag-list";
 import { Button, buttonVariants } from "@/components/ui/button";
 import type { ModeId } from "@/lib/modes";
 import { MODES, MODE_IDS } from "@/lib/modes";
@@ -31,6 +32,7 @@ export function SetupWizard() {
   const [, startTransition] = useTransition();
   const [mode, setMode] = useState<ModeId>("rpg");
   const [campaignLength, setCampaignLength] = useState<30 | 60 | 90>(30);
+  const [campaignId, setCampaignId] = useState<string | null>(null);
   const [goalTitle, setGoalTitle] = useState("");
   const [goalTag, setGoalTag] = useState("");
   const [actionTitle, setActionTitle] = useState("");
@@ -40,21 +42,27 @@ export function SetupWizard() {
 
   function finish() {
     startTransition(async () => {
-      const tags = goalTag.trim()
-        ? goalTag.trim().replace(/^#/, "").split(/\s+/)
-        : [];
-      await createGoal({ title: goalTitle.trim(), watchedTags: tags });
+      // One normalized tag list shared by the goal and its first action, so
+      // the action moves the goal from day one. The chosen campaign (when
+      // not skipped) is linked to that first goal.
+      const normalized = parseTagList(goalTag);
+      const tags = normalized.length ? normalized : ["general"];
+      await createGoal({
+        title: goalTitle.trim(),
+        watchedTags: tags,
+        ...(campaignId ? { campaignId } : {}),
+      });
       if (actionIsHabit) {
         await createHabit({
           title: actionTitle.trim(),
-          tags: tags.length ? tags : ["general"],
+          tags,
           effort: "medium",
           schedule: { kind: "daily" },
         });
       } else {
         await createTask({
           title: actionTitle.trim(),
-          tags: tags.length ? tags : ["general"],
+          tags,
           effort: "small",
           dueDate: null,
         });
@@ -167,10 +175,11 @@ export function SetupWizard() {
               size="lg"
               onPress={() =>
                 startTransition(async () => {
-                  await createCampaign({
+                  const created = await createCampaign({
                     title: `${modeCopy.label} — ${campaignLength} days`,
                     lengthDays: campaignLength,
                   });
+                  setCampaignId(created?.id ?? null);
                   setStep(2);
                 })
               }

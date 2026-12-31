@@ -2,33 +2,48 @@
 
 // The dashboard. Server-renders scores; client handles interaction.
 // Every action is a Server Action from src/app/actions.ts — the client
-// never touches the DB or supplies ownership.
+// never touches the DB or supplies ownership. When a SyncProvider wraps
+// the page (offline queue #7), habit/task mutations enqueue there instead
+// of calling Server Actions directly; pending entries overlay the board
+// immediately so offline edits — including toggling again — stay visible.
 
-import { useMemo, useOptimistic, useState, useTransition } from "react";
+import { useMemo, useState, useTransition } from "react";
 import Link from "next/link";
 import {
   Check,
   Flame,
+  Minus,
   Moon,
   Plus,
   RotateCcw,
-  Sparkles,
   Target,
-  Trash2,
 } from "lucide-react";
 import {
   completeTaskAction,
-  createGoal,
   createHabit,
   createTask,
-  deleteGoal,
   reopenTaskAction,
   setOccurrence,
   setRest,
   updateProfile,
 } from "@/app/actions";
+import { GoalManager } from "@/components/goal-manager";
+import { HabitEditor } from "@/components/habit-editor";
+import { LevelUpAnnouncement } from "@/components/level-up-announcement";
+import { useSync } from "@/components/sync-provider";
 import { Button, buttonVariants } from "@/components/ui/button";
-import type { Effort, Occurrence, Schedule } from "@/lib/engine";
+import {
+  isScheduledOn,
+  scheduleForDay,
+  targetCountForSchedule,
+  type Campaign,
+  type Effort,
+  type Goal,
+  type Habit,
+  type Occurrence,
+  type Schedule,
+} from "@/lib/engine";
+import { coalescedEntries } from "@/lib/offline-queue";
 import type { ModeCopy, ModeId } from "@/lib/modes";
 import { MODES, MODE_IDS } from "@/lib/modes";
 import { cn } from "@/lib/utils";
@@ -44,14 +59,8 @@ export interface ScoredGoalView {
   total: number;
   restartRecommended: boolean;
   paceStatus: "ahead" | "on-pace" | "behind" | null;
-}
-
-export interface HabitView {
-  id: string;
-  title: string;
-  tags: string[];
-  effort: Effort;
-  schedule: Schedule;
+  metric?: Goal["metric"];
+  campaignId?: string;
 }
 
 export interface TaskView {
@@ -70,8 +79,12 @@ export interface PlayerBoardProps {
   signedIn: boolean;
   timezone: string;
   displayName: string;
+  playerId: string | null;
+  weekStart: 0 | 1;
+  campaigns: Campaign[];
   goals: ScoredGoalView[];
-  habits: HabitView[];
+  /** Full engine habits, including archived ones (history stays visible). */
+  habits: Habit[];
   tasks: TaskView[];
   occurrences: Occurrence[];
   level: number;
@@ -81,11 +94,16 @@ export interface PlayerBoardProps {
   todayKey: string;
 }
 
-const PACE_LABEL: Record<"ahead" | "on-pace" | "behind", string> = {
-  ahead: "Ahead",
-  "on-pace": "On pace",
-  behind: "Behind",
-};
+function occurrenceStatus(
+  isRest: boolean,
+  metCount: number | null,
+  targetCount: number,
+): Occurrence["status"] {
+  if (isRest) return "rest";
+  if (metCount === 0) return "missed";
+  if (metCount !== null && metCount >= targetCount) return "met";
+  return "partial";
+}
 
 export function PlayerBoard(props: PlayerBoardProps) {
   const {
@@ -93,73 +111,163 @@ export function PlayerBoard(props: PlayerBoardProps) {
     modeId,
     signedIn,
     goals,
+    campaigns,
     habits,
     tasks,
     occurrences,
     todayKey,
+    playerId,
   } = props;
   const [, startTransition] = useTransition();
+  const sync = useSync();
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newHabitTitle, setNewHabitTitle] = useState("");
-  const [newGoalTitle, setNewGoalTitle] = useState("");
-  const [newGoalTag, setNewGoalTag] = useState("");
-
-  // Optimistic occurrence updates — instant feedback, server reconciles.
-  const [optimisticOccs, applyOptimistic] = useOptimistic(
-    occurrences,
-    (
-      state: Occurrence[],
-      action: {
-        habitId: string;
-        date: string;
-        metCount: number | null;
-        rest?: boolean;
-      },
-    ): Occurrence[] =>
-      state.some((o) => o.habitId === action.habitId && o.date === action.date)
-        ? state.map((o): Occurrence =>
-            o.habitId === action.habitId && o.date === action.date
-              ? {
-                  ...o,
-                  metCount: action.rest ? null : action.metCount,
-                  isRest: action.rest ?? false,
-                  status: action.rest
-                    ? "rest"
-                    : action.metCount === 0
-                      ? "missed"
-                      : action.metCount !== null &&
-                          action.metCount >= o.targetCount
-                        ? "met"
-                        : "partial",
-                }
-              : o,
-          )
-        : [
-            ...state,
-            {
-              id: `optimistic-${action.habitId}-${action.date}`,
-              habitId: action.habitId,
-              date: action.date,
-              metCount: action.rest ? null : action.metCount,
-              targetCount: 1,
-              isRest: action.rest ?? false,
-              status: action.rest ? "rest" : "pending",
-              xpAwarded: false,
-            } satisfies Occurrence,
-          ],
+  // Pending offline edits (latest per target) overlay the server
+  // occurrences, so a queued edit stays reflected and a second click
+  // correctly toggles from the reflected value. The page always wraps
+  // the board in SyncProvider, so this overlay is the only client-side
+  // reflection mechanism — no separate optimistic/fallback state.
+  const pendingEntries = sync?.pendingEntries;
+  const pendingWinners = useMemo(
+    () => (pendingEntries ? coalescedEntries(pendingEntries) : []),
+    [pendingEntries],
   );
 
-  const todaysHabits = useMemo(() => {
-    return habits.map((habit) => {
-      const occ = optimisticOccs.find(
-        (o) => o.habitId === habit.id && o.date === todayKey,
+  const effectiveOccs = useMemo(() => {
+    let result = occurrences;
+    for (const entry of pendingWinners) {
+      const action = entry.action;
+      if (action.kind !== "set-occurrence" && action.kind !== "set-rest") {
+        continue;
+      }
+      const habit = habits.find((h) => h.id === action.habitId);
+      if (!habit) continue;
+      const existing = result.find(
+        (o) => o.habitId === action.habitId && o.date === action.date,
       );
-      return { habit, occ: occ ?? null };
-    });
-  }, [habits, optimisticOccs, todayKey]);
+      const targetCount =
+        existing?.targetCount && existing.targetCount > 0
+          ? existing.targetCount
+          : targetCountForSchedule(scheduleForDay(habit, action.date)) || 1;
+      const isRest = action.kind === "set-rest";
+      const metCount = isRest ? null : action.metCount;
+      const next: Occurrence = {
+        id: existing?.id ?? `pending-${action.habitId}-${action.date}`,
+        habitId: action.habitId,
+        date: action.date,
+        metCount,
+        targetCount,
+        isRest,
+        status: occurrenceStatus(isRest, metCount, targetCount),
+        xpAwarded: existing?.xpAwarded ?? false,
+      };
+      result = existing
+        ? result.map((o) => (o === existing ? next : o))
+        : [...result, next];
+    }
+    return result;
+  }, [habits, occurrences, pendingWinners]);
 
-  const openTasks = tasks.filter((t) => t.completedAt === null);
-  const doneTasks = tasks.filter((t) => t.completedAt !== null);
+  const todaysHabits = useMemo(() => {
+    return habits
+      .filter((habit) => isScheduledOn(habit, todayKey))
+      .map((habit) => {
+        const occ = effectiveOccs.find(
+          (o) => o.habitId === habit.id && o.date === todayKey,
+        );
+        return { habit, occ: occ ?? null };
+      });
+  }, [effectiveOccs, habits, todayKey]);
+
+  // Non-archived habits stay editable even when not scheduled today.
+  const editableHabits = habits.filter((habit) => {
+    const archivedDay = habit.archivedAt?.slice(0, 10);
+    return !archivedDay || archivedDay > todayKey;
+  });
+
+  const effectiveTasks = useMemo(() => {
+    const pendingByTask = new Map(
+      pendingWinners
+        .filter(
+          (e) =>
+            e.action.kind === "complete-task" ||
+            e.action.kind === "reopen-task",
+        )
+        .map((e) => [
+          e.action.kind === "complete-task" || e.action.kind === "reopen-task"
+            ? e.action.taskId
+            : "",
+          e,
+        ]),
+    );
+    return tasks.map((task) => {
+      let completedAt = task.completedAt;
+      const pending = pendingByTask.get(task.id);
+      if (pending) {
+        completedAt =
+          pending.action.kind === "complete-task"
+            ? (task.completedAt ?? pending.queuedAt)
+            : null;
+      }
+      return completedAt === task.completedAt ? task : { ...task, completedAt };
+    });
+  }, [pendingWinners, tasks]);
+
+  const openTasks = effectiveTasks.filter((t) => t.completedAt === null);
+  const doneTasks = effectiveTasks.filter((t) => t.completedAt !== null);
+
+  function applyCount(habit: Habit, nextCount: number): void {
+    startTransition(async () => {
+      if (sync) {
+        sync.enqueueAction({
+          kind: "set-occurrence",
+          habitId: habit.id,
+          date: todayKey,
+          metCount: nextCount,
+        });
+      } else {
+        await setOccurrence({
+          habitId: habit.id,
+          date: todayKey,
+          metCount: nextCount,
+        });
+      }
+    });
+  }
+
+  function applyRest(habit: Habit): void {
+    startTransition(async () => {
+      if (sync) {
+        sync.enqueueAction({
+          kind: "set-rest",
+          habitId: habit.id,
+          date: todayKey,
+        });
+      } else {
+        await setRest({ habitId: habit.id, date: todayKey });
+      }
+    });
+  }
+
+  function completeTask(task: TaskView): void {
+    startTransition(async () => {
+      if (sync) {
+        sync.enqueueAction({ kind: "complete-task", taskId: task.id });
+      } else {
+        await completeTaskAction({ taskId: task.id });
+      }
+    });
+  }
+
+  function reopenTask(task: TaskView): void {
+    startTransition(async () => {
+      if (sync) {
+        sync.enqueueAction({ kind: "reopen-task", taskId: task.id });
+      } else {
+        await reopenTaskAction({ taskId: task.id });
+      }
+    });
+  }
 
   if (!signedIn) {
     return (
@@ -239,6 +347,12 @@ export function PlayerBoard(props: PlayerBoardProps) {
         </div>
       </header>
 
+      <LevelUpAnnouncement
+        playerId={playerId}
+        level={props.level}
+        mode={mode}
+      />
+
       {/* Mode switcher — presentation only, progress persists (ADR: modes) */}
       <section aria-label="Fantasy mode" className="mb-6 flex flex-wrap gap-2">
         {MODE_IDS.map((id) => (
@@ -257,189 +371,96 @@ export function PlayerBoard(props: PlayerBoardProps) {
         ))}
       </section>
 
-      {/* Goals */}
-      <section aria-labelledby="goals-h" className="mb-10">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 id="goals-h" className="text-lg font-semibold">
-            {mode.goals}
-          </h2>
-        </div>
-        <ul className="grid gap-3 sm:grid-cols-2">
-          {goals.map((goal) => (
-            <li key={goal.id} className="rounded-xl border bg-card p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <p className="font-medium">{goal.title}</p>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    watching {goal.watchedTags.map((t) => `#${t}`).join(" ")}
-                    {goal.targetDate ? ` · until ${goal.targetDate}` : ""}
-                  </p>
-                </div>
-                {goal.achievedAt ? (
-                  <Sparkles
-                    aria-label="Achieved"
-                    className="size-5 text-primary"
-                  />
-                ) : goal.paceStatus ? (
-                  <span
-                    className={cn(
-                      "rounded-full px-2 py-0.5 text-xs font-medium",
-                      goal.paceStatus === "ahead" &&
-                        "bg-primary/10 text-primary",
-                      goal.paceStatus === "on-pace" &&
-                        "bg-muted text-foreground",
-                      goal.paceStatus === "behind" &&
-                        "bg-destructive/10 text-destructive",
-                    )}
-                  >
-                    {PACE_LABEL[goal.paceStatus]}
-                  </span>
-                ) : null}
-              </div>
+      {/* Goals + campaigns — owned by GoalManager (creation included) */}
+      <GoalManager
+        goals={goals}
+        campaigns={campaigns}
+        todayKey={todayKey}
+        mode={mode}
+      />
 
-              {goal.score === null ? (
-                <p className="mt-3 text-sm text-muted-foreground">
-                  No score yet — schedule actions to begin.
-                </p>
-              ) : goal.restartRecommended ? (
-                <div className="mt-3 flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2">
-                  <p className="text-sm text-muted-foreground">
-                    {mode.momentum} reset — today is a fresh start.
-                  </p>
-                  <RotateCcw aria-hidden className="size-4 text-primary" />
-                </div>
-              ) : (
-                <>
-                  <div className="mt-3 flex items-baseline gap-2">
-                    <span className="text-2xl font-bold tabular-nums">
-                      {goal.score}%
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      {goal.met} of {goal.total} planned{" "}
-                      {goal.total === 1 ? "period" : "periods"} · last{" "}
-                      {props.windowDays} days
-                    </span>
-                  </div>
-                  <div
-                    aria-hidden
-                    className="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted"
-                  >
-                    <div
-                      className="h-full rounded-full bg-primary transition-all"
-                      style={{ width: `${goal.score}%` }}
-                    />
-                  </div>
-                </>
-              )}
-              <div className="mt-3 flex justify-end">
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onPress={() =>
-                    startTransition(
-                      async () => void (await deleteGoal({ goalId: goal.id })),
-                    )
-                  }
-                >
-                  <Trash2 aria-hidden className="size-3.5" /> Remove
-                </Button>
-              </div>
-            </li>
-          ))}
-        </ul>
-        <form
-          className="mt-3 flex flex-wrap gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!newGoalTitle.trim()) return;
-            const tags = newGoalTag.trim()
-              ? newGoalTag.trim().split(/\s+/)
-              : [];
-            startTransition(async () => {
-              await createGoal({
-                title: newGoalTitle.trim(),
-                watchedTags: tags,
-              });
-              setNewGoalTitle("");
-              setNewGoalTag("");
-            });
-          }}
-        >
-          <label htmlFor="new-goal" className="sr-only">
-            New {mode.goals.replace(/s$/, "").toLowerCase()} title
-          </label>
-          <input
-            id="new-goal"
-            value={newGoalTitle}
-            onChange={(e) => setNewGoalTitle(e.target.value)}
-            placeholder={`New ${mode.goals.replace(/s$/, "").toLowerCase()} — e.g. Run a 10K`}
-            className="h-8 min-w-0 flex-1 rounded-lg border bg-input/30 px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
-          />
-          <label htmlFor="new-goal-tag" className="sr-only">
-            Tags this goal watches
-          </label>
-          <input
-            id="new-goal-tag"
-            value={newGoalTag}
-            onChange={(e) => setNewGoalTag(e.target.value)}
-            placeholder="#fitness"
-            className="h-8 w-28 rounded-lg border bg-input/30 px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
-          />
-          <button
-            type="submit"
-            disabled={!newGoalTitle.trim()}
-            className={buttonVariants({ size: "sm" })}
-          >
-            <Plus aria-hidden className="size-3.5" /> Add
-          </button>
-        </form>
-      </section>
-
-      {/* Today's habits */}
+      {/* Today's habits — scheduled today only (archived/unscheduled excluded) */}
       <section aria-labelledby="habits-h" className="mb-10">
         <h2 id="habits-h" className="mb-3 text-lg font-semibold">
           Today&apos;s plan
         </h2>
-        {habits.length === 0 ? (
+        {todaysHabits.length === 0 ? (
           <p className="rounded-xl border border-dashed p-4 text-sm text-muted-foreground">
-            No habits yet. Add one below — daily, weekdays, times per week, or
-            times per day.
+            {habits.length === 0
+              ? "No habits yet. Add one below — daily, weekdays, times per week, or times per day."
+              : "No habits are scheduled for today. You can still edit them below."}
           </p>
         ) : (
           <ul className="grid gap-2">
             {todaysHabits.map(({ habit, occ }) => {
               const met = occ?.metCount ?? 0;
               const rest = occ?.isRest ?? false;
+              const schedule = scheduleForDay(habit, todayKey);
+              const targetCount =
+                occ?.targetCount && occ.targetCount > 0
+                  ? occ.targetCount
+                  : targetCountForSchedule(schedule) || 1;
               return (
                 <li
                   key={habit.id}
                   className="flex items-center gap-3 rounded-xl border bg-card p-3"
                 >
-                  <Button
-                    aria-label={
-                      rest
-                        ? `${habit.title} — rest day`
-                        : `${habit.title} — mark done`
-                    }
-                    variant={met > 0 ? "default" : "outline"}
-                    size="icon"
-                    onPress={() =>
-                      startTransition(async () => {
-                        applyOptimistic({
-                          habitId: habit.id,
-                          date: todayKey,
-                          metCount: met > 0 ? 0 : 1,
-                        });
-                        await setOccurrence({
-                          habitId: habit.id,
-                          date: todayKey,
-                          metCount: met > 0 ? 0 : 1,
-                        });
-                      })
-                    }
-                  >
-                    <Check aria-hidden className="size-4" />
-                  </Button>
+                  {targetCount > 1 ? (
+                    rest ? (
+                      <span className="flex items-center gap-2">
+                        <span className="text-sm text-muted-foreground">
+                          Rest
+                        </span>
+                        <Button
+                          aria-label={`Undo rest for ${habit.title}`}
+                          variant="outline"
+                          size="sm"
+                          onPress={() => applyCount(habit, 0)}
+                        >
+                          Undo rest
+                        </Button>
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1">
+                        <Button
+                          aria-label={`Decrease ${habit.title} count`}
+                          variant="outline"
+                          size="icon-sm"
+                          isDisabled={met <= 0}
+                          onPress={() => applyCount(habit, met - 1)}
+                        >
+                          <Minus aria-hidden className="size-3.5" />
+                        </Button>
+                        <span className="min-w-11 text-center text-sm tabular-nums">
+                          {`${met} of ${targetCount}`}
+                        </span>
+                        <Button
+                          aria-label={`Increase ${habit.title} count`}
+                          variant="outline"
+                          size="icon-sm"
+                          isDisabled={met >= targetCount}
+                          onPress={() => applyCount(habit, met + 1)}
+                        >
+                          <Plus aria-hidden className="size-3.5" />
+                        </Button>
+                      </span>
+                    )
+                  ) : (
+                    <Button
+                      aria-label={
+                        rest
+                          ? `${habit.title} — undo rest`
+                          : met > 0
+                            ? `${habit.title} — undo`
+                            : `${habit.title} — mark done`
+                      }
+                      variant={met > 0 ? "default" : "outline"}
+                      size="icon"
+                      onPress={() => applyCount(habit, rest || met > 0 ? 0 : 1)}
+                    >
+                      <Check aria-hidden className="size-4" />
+                    </Button>
+                  )}
                   <div className="min-w-0 flex-1">
                     <p
                       className={cn(
@@ -451,24 +472,14 @@ export function PlayerBoard(props: PlayerBoardProps) {
                     </p>
                     <p className="text-xs text-muted-foreground">
                       {habit.tags.map((t) => `#${t}`).join(" ")} ·{" "}
-                      {describeSchedule(habit.schedule)}
+                      {describeSchedule(schedule)}
                     </p>
                   </div>
                   <Button
                     aria-label={`Mark ${habit.title} as rest today`}
                     variant="ghost"
                     size="icon-sm"
-                    onPress={() =>
-                      startTransition(async () => {
-                        applyOptimistic({
-                          habitId: habit.id,
-                          date: todayKey,
-                          metCount: null,
-                          rest: true,
-                        });
-                        await setRest({ habitId: habit.id, date: todayKey });
-                      })
-                    }
+                    onPress={() => applyRest(habit)}
                   >
                     <Moon aria-hidden className="size-3.5" />
                   </Button>
@@ -516,6 +527,22 @@ export function PlayerBoard(props: PlayerBoardProps) {
         </form>
       </section>
 
+      {/* Habit editors — every non-archived habit, scheduled today or not */}
+      {editableHabits.length > 0 ? (
+        <section aria-labelledby="habit-editors-h" className="mb-10">
+          <h2 id="habit-editors-h" className="mb-3 text-lg font-semibold">
+            Habits
+          </h2>
+          <ul className="grid gap-2">
+            {editableHabits.map((habit) => (
+              <li key={habit.id}>
+                <HabitEditor habit={habit} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       {/* Tasks */}
       <section aria-labelledby="tasks-h">
         <h2 id="tasks-h" className="mb-3 text-lg font-semibold">
@@ -537,12 +564,7 @@ export function PlayerBoard(props: PlayerBoardProps) {
                   aria-label={`Complete ${task.title}`}
                   variant="outline"
                   size="icon"
-                  onPress={() =>
-                    startTransition(
-                      async () =>
-                        void (await completeTaskAction({ taskId: task.id })),
-                    )
-                  }
+                  onPress={() => completeTask(task)}
                 >
                   <Check aria-hidden className="size-4" />
                 </Button>
@@ -563,12 +585,7 @@ export function PlayerBoard(props: PlayerBoardProps) {
                   aria-label={`Reopen ${task.title}`}
                   variant="ghost"
                   size="icon-sm"
-                  onPress={() =>
-                    startTransition(
-                      async () =>
-                        void (await reopenTaskAction({ taskId: task.id })),
-                    )
-                  }
+                  onPress={() => reopenTask(task)}
                 >
                   <RotateCcw aria-hidden className="size-3.5" />
                 </Button>
@@ -622,7 +639,7 @@ export function PlayerBoard(props: PlayerBoardProps) {
   );
 }
 
-/** Human schedule text — mirrors engine.Schedule. */
+/** Human schedule text — mirrors engine.Schedule for the day shown. */
 function describeSchedule(schedule: Schedule): string {
   if (schedule.kind === "daily") return "daily";
   if (schedule.kind === "times-per-day") return `${schedule.count}× a day`;

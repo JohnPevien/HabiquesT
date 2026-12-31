@@ -4,6 +4,8 @@
 // client can never supply user_id.
 
 import { relations } from "drizzle-orm";
+
+import type { Schedule, ScheduleHistoryEntry } from "@/lib/engine";
 import {
   boolean,
   index,
@@ -97,7 +99,11 @@ export const habits = app.table(
     title: text("title").notNull(),
     tags: jsonb("tags").notNull().default([]),
     effort: text("effort").notNull().default("medium"), // small | medium | major
-    schedule: jsonb("schedule").notNull(), // engine.Schedule
+    schedule: jsonb("schedule").$type<Schedule>().notNull(), // engine.Schedule (latest)
+    // Schedule eras in ascending `from` order; edits apply forward only.
+    scheduleHistory: jsonb("schedule_history").$type<ScheduleHistoryEntry[]>(),
+    // First excluded local day (YYYY-MM-DD); null while the habit is active.
+    archivedAt: text("archived_at"),
     createdAt: text("created_at").notNull(), // local day key
   },
   (t) => [index("habits_user_idx").on(t.userId)],
@@ -122,6 +128,9 @@ export const occurrences = app.table(
     status: text("status").notNull().default("pending"),
     // XP pays once per actual completion (ADR).
     xpAwarded: boolean("xp_awarded").notNull().default(false),
+    // Points stored at award time — permanent even if effort is later edited,
+    // the day is corrected to a miss, or it is marked rest.
+    xpPoints: integer("xp_points").notNull().default(0),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -146,6 +155,8 @@ export const tasks = app.table(
     completedAt: timestamp("completed_at", { withTimezone: true }),
     // Reopen nulls completedAt but keeps xpAwarded — XP paid stays paid.
     xpAwarded: boolean("xp_awarded").notNull().default(false),
+    // Points stored at first completion — survive effort edits and reopen.
+    xpPoints: integer("xp_points").notNull().default(0),
     createdAt: text("created_at").notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .notNull()

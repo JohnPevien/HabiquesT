@@ -32,15 +32,22 @@ export default function SignInPage() {
     e.preventDefault();
     setPending(true);
     setError(null);
-    const { error } = await authClient.signIn.emailOtp({
-      email,
-      callbackURL: "/",
-    });
-    setPending(false);
-    if (error) {
-      setError(error.message ?? "Could not send the link. Try again.");
-    } else {
-      setSent(true);
+    try {
+      // Magic link, not email-otp: signIn.emailOtp requires an `otp` code
+      // this form never collects (see bundled @neondatabase/auth types).
+      const { error } = await authClient.signIn.magicLink({
+        email,
+        callbackURL: "/",
+      });
+      if (error) {
+        setError(error.message ?? "Could not send the link. Try again.");
+      } else {
+        setSent(true);
+      }
+    } catch {
+      setError("Could not send the link. Try again.");
+    } finally {
+      setPending(false);
     }
   }
 

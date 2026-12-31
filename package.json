@@ -19,7 +19,7 @@
     "test:e2e:headed": "playwright test --headed",
     "test:a11y": "playwright test --grep @a11y",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:run",
-    "check:full": "pnpm check && pnpm build && pnpm test:e2e",
+    "check:full": "pnpm check && pnpm build && E2E_PREBUILT=1 pnpm test:e2e",
     "prepare": "husky"
   },
   "engines": {
@@ -43,6 +43,7 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",
+    "@electric-sql/pglite": "^0.6.4",
     "@playwright/test": "1.62.1",
     "@tailwindcss/postcss": "^4",
     "@testing-library/dom": "^10.4.1",
