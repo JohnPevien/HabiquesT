@@ -131,6 +131,41 @@ export function CalendarPanel({
       occ: occByHabitAndDate.get(`${habit.id}:${selectedDay}`) ?? null,
     }));
 
+  // Weekly quotas aggregate logged counts on times-per-week days in the
+  // profile week containing selectedDay (single pass over occurrences).
+  const weekProgressByHabit = useMemo(() => {
+    const weekStartKey = weekStartDayKey(selectedDay, weekStart);
+    const weekEndKey = addDaysToDayKey(weekStartKey, 6);
+    const totals = new Map<
+      string,
+      { habit: Habit; count: number; sum: number }
+    >();
+    for (const habit of habits) {
+      if (!isScheduledOn(habit, selectedDay)) continue;
+      const schedule = scheduleForDay(habit, selectedDay);
+      if (schedule.kind === "times-per-week") {
+        totals.set(habit.id, { habit, count: schedule.count, sum: 0 });
+      }
+    }
+    for (const o of occByHabitAndDate.values()) {
+      if (o.isRest || o.date < weekStartKey || o.date > weekEndKey) continue;
+      const entry = totals.get(o.habitId);
+      if (!entry) continue;
+      const { habit } = entry;
+      if (
+        isScheduledOn(habit, o.date) &&
+        scheduleForDay(habit, o.date).kind === "times-per-week"
+      ) {
+        entry.sum += Math.max(o.metCount ?? 0, 0);
+      }
+    }
+    const result = new Map<string, number>();
+    for (const [id, { count, sum }] of totals) {
+      result.set(id, Math.min(sum, count));
+    }
+    return result;
+  }, [occByHabitAndDate, habits, selectedDay, weekStart]);
+
   if (habits.length === 0) return null;
 
   const editable = editableDays.has(selectedDay);
@@ -305,27 +340,7 @@ export function CalendarPanel({
                 ? occ.targetCount
                 : targetCountForSchedule(schedule) || 1;
             const isWeekly = schedule.kind === "times-per-week";
-            const weekProgress = isWeekly
-              ? Math.min(
-                  [...occByHabitAndDate.values()]
-                    .filter(
-                      (o) =>
-                        o.habitId === habit.id &&
-                        !o.isRest &&
-                        isScheduledOn(habit, o.date) &&
-                        scheduleForDay(habit, o.date).kind ===
-                          "times-per-week" &&
-                        o.date >= weekStartDayKey(selectedDay, weekStart) &&
-                        o.date <=
-                          addDaysToDayKey(
-                            weekStartDayKey(selectedDay, weekStart),
-                            6,
-                          ),
-                    )
-                    .reduce((sum, o) => sum + Math.max(o.metCount ?? 0, 0), 0),
-                  schedule.count,
-                )
-              : 0;
+            const weekProgress = weekProgressByHabit.get(habit.id) ?? 0;
             return (
               <li key={habit.id} className="flex items-center gap-3 text-sm">
                 <span className="min-w-0 flex-1 truncate">{habit.title}</span>

@@ -765,6 +765,13 @@ export async function completeSetup(input: {
   const { userId, timezone } = await actingAs();
   const goalTitle = validateTitle(input.goalTitle, "Goal title");
   const tags = normalizeTags(input.tags ?? []);
+  if (
+    !input.action ||
+    typeof input.action !== "object" ||
+    (input.action.kind !== "habit" && input.action.kind !== "task")
+  ) {
+    throw new Error('Action kind must be "habit" or "task"');
+  }
   const today = todayIn(timezone);
   const campaignId =
     input.campaignId !== undefined

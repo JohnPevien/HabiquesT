@@ -1012,6 +1012,25 @@ describe("completeSetup", () => {
     expect(current.state.goals).toEqual([]);
     expect(current.state.habits).toEqual([]);
   });
+
+  test("rejects an invalid action kind upfront and leaves zero goals, habits, and tasks", async () => {
+    signInAs(newPlayerId());
+
+    await expect(
+      actions.completeSetup({
+        goalTitle: "Run a 10K",
+        tags: ["fitness"],
+        action: {
+          kind: "quest" as unknown as "habit",
+          title: "Slay a dragon",
+        },
+      }),
+    ).rejects.toThrow(/action kind/i);
+
+    expect(await db.select().from(schema.goals)).toEqual([]);
+    expect(await db.select().from(schema.habits)).toEqual([]);
+    expect(await db.select().from(schema.tasks)).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------

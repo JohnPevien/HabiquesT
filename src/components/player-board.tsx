@@ -135,7 +135,10 @@ export function PlayerBoard(props: PlayerBoardProps) {
   const [taskCreateError, setTaskCreateError] = useState<string | null>(null);
   // Board-owned archive confirmation survives HabitEditor unmounting when
   // revalidated server props remove the archived habit from editableHabits.
-  const [archivedNotice, setArchivedNotice] = useState<string | null>(null);
+  const [archivedNotice, setArchivedNotice] = useState<{
+    seq: number;
+    text: string;
+  } | null>(null);
   const archivedNoticeRef = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     if (archivedNotice !== null) archivedNoticeRef.current?.focus();
@@ -196,6 +199,41 @@ export function PlayerBoard(props: PlayerBoardProps) {
         return { habit, occ: occ ?? null };
       });
   }, [effectiveOccs, habits, todayKey]);
+
+  // Weekly quotas aggregate logged counts from days on a times-per-week
+  // schedule in the profile week; today's entry is only today's logged count.
+  const weekProgressByHabit = useMemo(() => {
+    const weekStartKey = weekStartDayKey(todayKey, props.weekStart);
+    const weekEndKey = addDaysToDayKey(weekStartKey, 6);
+    const totals = new Map<
+      string,
+      { habit: Habit; count: number; sum: number }
+    >();
+    for (const habit of habits) {
+      if (!isScheduledOn(habit, todayKey)) continue;
+      const schedule = scheduleForDay(habit, todayKey);
+      if (schedule.kind === "times-per-week") {
+        totals.set(habit.id, { habit, count: schedule.count, sum: 0 });
+      }
+    }
+    for (const o of effectiveOccs) {
+      if (o.isRest || o.date < weekStartKey || o.date > weekEndKey) continue;
+      const entry = totals.get(o.habitId);
+      if (!entry) continue;
+      const { habit } = entry;
+      if (
+        isScheduledOn(habit, o.date) &&
+        scheduleForDay(habit, o.date).kind === "times-per-week"
+      ) {
+        entry.sum += Math.max(o.metCount ?? 0, 0);
+      }
+    }
+    const result = new Map<string, number>();
+    for (const [id, { count, sum }] of totals) {
+      result.set(id, Math.min(sum, count));
+    }
+    return result;
+  }, [effectiveOccs, habits, todayKey, props.weekStart]);
 
   // Non-archived habits stay editable even when not scheduled today.
   const editableHabits = habits.filter((habit) => {
@@ -422,31 +460,7 @@ export function PlayerBoard(props: PlayerBoardProps) {
               // times-per-week schedule in the profile week; today's entry
               // is only today's logged count.
               const isWeekly = schedule.kind === "times-per-week";
-              const weekProgress = isWeekly
-                ? Math.min(
-                    effectiveOccs
-                      .filter(
-                        (o) =>
-                          o.habitId === habit.id &&
-                          !o.isRest &&
-                          isScheduledOn(habit, o.date) &&
-                          scheduleForDay(habit, o.date).kind ===
-                            "times-per-week" &&
-                          o.date >=
-                            weekStartDayKey(todayKey, props.weekStart) &&
-                          o.date <=
-                            addDaysToDayKey(
-                              weekStartDayKey(todayKey, props.weekStart),
-                              6,
-                            ),
-                      )
-                      .reduce(
-                        (sum, o) => sum + Math.max(o.metCount ?? 0, 0),
-                        0,
-                      ),
-                    schedule.count,
-                  )
-                : 0;
+              const weekProgress = weekProgressByHabit.get(habit.id) ?? 0;
               return (
                 <li
                   key={habit.id}
@@ -625,7 +639,7 @@ export function PlayerBoard(props: PlayerBoardProps) {
               role="status"
               className="mb-3 text-sm outline-none"
             >
-              {archivedNotice}
+              {archivedNotice.text}
             </p>
           ) : null}
           <ul className="grid gap-2">
@@ -634,10 +648,12 @@ export function PlayerBoard(props: PlayerBoardProps) {
                 <HabitEditor
                   habit={habit}
                   onArchived={(title) =>
-                    setArchivedNotice(
-                      title +
+                    setArchivedNotice((prev) => ({
+                      seq: (prev?.seq ?? 0) + 1,
+                      text:
+                        title +
                         " archived. Its history stays in Momentum and the calendar.",
-                    )
+                    }))
                   }
                 />
               </li>

@@ -493,6 +493,66 @@ describe("PlayerBoard sharedcontract integration", () => {
     expect(archiveHabit).toHaveBeenCalledWith({ habitId: dailyHabit.id });
   });
 
+  test("archiving a second same-title habit re-focuses the notice instead of dropping focus to body", async () => {
+    const user = userEvent.setup();
+    const first = habit({ id: "h-twin-1", title: "Stretch" });
+    const second = habit({ id: "h-twin-2", title: "Stretch" });
+    const view = render(
+      <PlayerBoard {...baseProps({ habits: [first, second] })} />,
+    );
+
+    await user.click(
+      screen.getAllByRole("button", { name: "Archive Stretch" })[0],
+    );
+    await user.click(
+      screen.getAllByRole("button", { name: "Confirm archive Stretch" })[0],
+    );
+
+    const noticeText =
+      "Stretch archived. Its history stays in Momentum and the calendar.";
+    const notice = await screen.findByRole("status");
+    expect(notice).toHaveTextContent(noticeText);
+    await waitFor(() => expect(notice).toHaveFocus());
+
+    view.rerender(
+      <PlayerBoard
+        {...baseProps({
+          habits: [{ ...first, archivedAt: TODAY }, second],
+        })}
+      />,
+    );
+    expect(notice).toHaveFocus();
+
+    // Move focus elsewhere before archiving the second same-title habit.
+    const input = screen.getByLabelText(/New habit title/i);
+    await user.click(input);
+    expect(input).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: "Archive Stretch" }));
+    await user.click(
+      screen.getByRole("button", { name: "Confirm archive Stretch" }),
+    );
+
+    // Revalidated props arrive with both habits archived.
+    view.rerender(
+      <PlayerBoard
+        {...baseProps({
+          habits: [
+            { ...first, archivedAt: TODAY },
+            { ...second, archivedAt: TODAY },
+          ],
+        })}
+      />,
+    );
+
+    const persisted = screen.getByRole("status");
+    expect(persisted).toHaveTextContent(noticeText);
+    await waitFor(() => expect(persisted).toHaveFocus());
+    expect(document.activeElement).not.toBe(document.body);
+    expect(archiveHabit).toHaveBeenCalledWith({ habitId: first.id });
+    expect(archiveHabit).toHaveBeenCalledWith({ habitId: second.id });
+  });
+
   test("habit creation cannot double-submit and errors are shown with the title kept", async () => {
     const user = userEvent.setup();
     let release!: () => void;
