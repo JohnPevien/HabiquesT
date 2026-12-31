@@ -10,6 +10,7 @@ import {
   flushQueueDetailed,
   loadQueue,
   queueStorageKey,
+  queueTargetKey,
   saveQueue,
 } from "@/lib/offline-queue";
 
@@ -445,6 +446,25 @@ describe("per-player storage", () => {
     const after = discardEntry(entries, "q1");
     expect(after.map((e) => e.id)).toEqual(["q2"]);
     expect(discardEntry(entries, "missing")).toHaveLength(2);
+  });
+
+  test("queueTargetKey is shared across kinds for the same target", () => {
+    expect(
+      queueTargetKey({
+        kind: "set-occurrence",
+        habitId: "h1",
+        date: "2026-09-24",
+        metCount: 1,
+      }),
+    ).toBe(
+      queueTargetKey({ kind: "set-rest", habitId: "h1", date: "2026-09-24" }),
+    );
+    expect(queueTargetKey({ kind: "complete-task", taskId: "t1" })).toBe(
+      queueTargetKey({ kind: "reopen-task", taskId: "t1" }),
+    );
+    expect(queueTargetKey({ kind: "complete-task", taskId: "t1" })).not.toBe(
+      queueTargetKey({ kind: "complete-task", taskId: "t2" }),
+    );
   });
 
   test("enqueue accepts an explicit queuedAt timestamp", () => {

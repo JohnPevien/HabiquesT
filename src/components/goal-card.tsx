@@ -157,7 +157,16 @@ export function GoalCard({
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const editButtonRef = useRef<HTMLButtonElement>(null);
+  const removeButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusRef = useRef(false);
   const campaign = campaigns.find((c) => c.id === goal.campaignId);
+
+  useEffect(() => {
+    if (!confirmingDelete && returnFocusRef.current) {
+      returnFocusRef.current = false;
+      removeButtonRef.current?.focus();
+    }
+  }, [confirmingDelete]);
 
   function closeEditor() {
     setEditing(false);
@@ -279,7 +288,10 @@ export function GoalCard({
             confirmAriaLabel={`Confirm delete ${goal.title}`}
             cancelAriaLabel={`Cancel delete ${goal.title}`}
             onConfirm={removeGoal}
-            onCancel={() => setConfirmingDelete(false)}
+            onCancel={() => {
+              returnFocusRef.current = true;
+              setConfirmingDelete(false);
+            }}
           />
         ) : (
           <div className="flex flex-wrap justify-end gap-2">
@@ -305,6 +317,7 @@ export function GoalCard({
               </Button>
             )}
             <Button
+              ref={removeButtonRef}
               variant="ghost"
               size="sm"
               aria-label={`Remove ${goal.title}`}

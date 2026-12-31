@@ -112,7 +112,7 @@ export function loadQueue(
  * day target the same record, and complete/reopen target the same task, so
  * only the latest action per target may replay.
  */
-function actionKey(action: QueuedAction): string {
+export function queueTargetKey(action: QueuedAction): string {
   if (action.kind === "set-occurrence" || action.kind === "set-rest") {
     return `occurrence:${action.habitId}:${action.date}`;
   }
@@ -146,7 +146,7 @@ export interface FlushResult {
 export function coalescedEntries(queue: QueueEntry[]): QueueEntry[] {
   const latestByTarget = new Map<string, QueueEntry>();
   for (const entry of queue) {
-    const key = actionKey(entry.action);
+    const key = queueTargetKey(entry.action);
     const existing = latestByTarget.get(key);
     if (
       !existing ||
@@ -156,7 +156,7 @@ export function coalescedEntries(queue: QueueEntry[]): QueueEntry[] {
     }
   }
   return queue.filter(
-    (entry) => latestByTarget.get(actionKey(entry.action)) === entry,
+    (entry) => latestByTarget.get(queueTargetKey(entry.action)) === entry,
   );
 }
 

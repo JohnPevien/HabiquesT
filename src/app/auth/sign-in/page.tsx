@@ -18,13 +18,18 @@ export default function SignInPage() {
   async function signInWithGoogle() {
     setPending(true);
     setError(null);
-    const { error } = await authClient.signIn.social({
-      provider: "google",
-      callbackURL: "/",
-    });
-    if (error) {
+    try {
+      const { error } = await authClient.signIn.social({
+        provider: "google",
+        callbackURL: "/",
+      });
+      if (error) {
+        setError(error.message ?? "Google sign-in failed. Try again.");
+      }
+    } catch {
+      setError("Google sign-in failed. Try again.");
+    } finally {
       setPending(false);
-      setError(error.message ?? "Google sign-in failed. Try again.");
     }
   }
 

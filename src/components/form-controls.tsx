@@ -29,7 +29,8 @@ export function FormError({ message }: { message: string | null }) {
 
 /**
  * Two-step confirmation: nothing runs until the confirm control is
- * pressed. Focus lands on the confirm button when the prompt opens.
+ * pressed. Focus lands on Cancel (the safe choice) when the prompt
+ * opens; callers return focus to their trigger on cancellation.
  */
 export function ConfirmControls({
   prompt,
@@ -46,16 +47,15 @@ export function ConfirmControls({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    confirmRef.current?.focus();
+    cancelRef.current?.focus();
   }, []);
   return (
     <div className="space-y-2">
       <p className="text-sm text-foreground">{prompt}</p>
       <div className="flex flex-wrap gap-2">
         <Button
-          ref={confirmRef}
           variant="destructive"
           size="sm"
           aria-label={confirmAriaLabel}
@@ -64,6 +64,7 @@ export function ConfirmControls({
           {confirmText}
         </Button>
         <Button
+          ref={cancelRef}
           variant="ghost"
           size="sm"
           aria-label={cancelAriaLabel}

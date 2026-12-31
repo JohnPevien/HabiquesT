@@ -3,8 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
+  archiveHabit,
   completeTaskAction,
   createHabit,
+  createTask,
   reopenTaskAction,
   setOccurrence,
   setRest,
@@ -22,6 +24,8 @@ vi.mock("@/app/actions", () => ({
   createHabit: vi.fn(async () => {}),
   createTask: vi.fn(async () => {}),
   updateProfile: vi.fn(async () => {}),
+  updateHabit: vi.fn(async () => {}),
+  archiveHabit: vi.fn(async () => {}),
 }));
 
 vi.mock("@/components/goal-manager", () => ({
@@ -44,12 +48,6 @@ vi.mock("@/components/goal-manager", () => ({
         campaigns:{campaigns.length} today:{todayKey}
       </p>
     </section>
-  ),
-}));
-
-vi.mock("@/components/habit-editor", () => ({
-  HabitEditor: ({ habit }: { habit: { title: string } }) => (
-    <p>Edit habit: {habit.title}</p>
   ),
 }));
 
@@ -219,10 +217,14 @@ describe("PlayerBoard sharedcontract integration", () => {
     expect(plan).not.toHaveTextContent("Old habit");
 
     // Editors: every non-archived habit, including the unscheduled Tuesday one.
-    expect(screen.getByText("Edit habit: Stretch")).toBeVisible();
-    expect(screen.getByText("Edit habit: Tuesday lift")).toBeVisible();
-    expect(screen.getByText("Edit habit: Swim")).toBeVisible();
-    expect(screen.queryByText("Edit habit: Old habit")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Stretch" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Edit Tuesday lift" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Edit Swim" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Edit Old habit" }),
+    ).not.toBeInTheDocument();
   });
 
   test("quota habits get count controls that dispatch the day's metCount", async () => {
@@ -367,6 +369,180 @@ describe("PlayerBoard sharedcontract integration", () => {
         metCount: 0,
       }),
     );
+  });
+
+  test("weekly habits show aggregated week progress and today-scoped counters", async () => {
+    const user = userEvent.setup();
+    const wednesday = "2026-09-30"; // week starts Monday 2026-09-28
+    const weeklyOcc = (id: string, date: string, metCount: number) => ({
+      id,
+      habitId: "h-weekly",
+      date,
+      metCount,
+      targetCount: 3,
+      isRest: false,
+      status: metCount >= 3 ? ("met" as const) : ("partial" as const),
+      xpAwarded: false,
+    });
+    render(
+      <PlayerBoard
+        {...baseProps({
+          habits: [weeklyHabit],
+          todayKey: wednesday,
+          weekStart: 1,
+          occurrences: [
+            weeklyOcc("o-mon", "2026-09-28", 1),
+            weeklyOcc("o-tue", "2026-09-29", 1),
+            weeklyOcc("o-wed", wednesday, 1),
+          ],
+        })}
+      />,
+    );
+    // Aggregated profile-week progress (Mon+Tue+Wed logged), today count separate.
+    expect(screen.getByText(/3 of 3 this week/)).toBeVisible();
+    expect(screen.getByText(/1 today/)).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Decrease Swim count today" }),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(setOccurrence)).toHaveBeenCalledWith({
+        habitId: "h-weekly",
+        date: wednesday,
+        metCount: 0,
+      }),
+    );
+  });
+
+  test("weekly progress ignores daily-era rows from before a mid-week schedule switch", () => {
+    const wednesday = "2026-09-30";
+    const switchedHabit = habit({
+      id: "h-switched",
+      title: "Row",
+      schedule: { kind: "times-per-week", count: 3 },
+      scheduleHistory: [
+        { from: "2026-09-01", schedule: { kind: "daily" } },
+        {
+          from: wednesday,
+          schedule: { kind: "times-per-week", count: 3 },
+        },
+      ],
+    });
+    const dailyRow = (id: string, date: string) => ({
+      id,
+      habitId: "h-switched",
+      date,
+      metCount: 1,
+      targetCount: 1,
+      isRest: false,
+      status: "met" as const,
+      xpAwarded: false,
+    });
+
+    render(
+      <PlayerBoard
+        {...baseProps({
+          habits: [switchedHabit],
+          todayKey: wednesday,
+          weekStart: 1,
+          occurrences: [
+            dailyRow("o-mon", "2026-09-28"),
+            dailyRow("o-tue", "2026-09-29"),
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByText("0 of 3 this week")).toBeVisible();
+    expect(screen.queryByText("2 of 3 this week")).not.toBeInTheDocument();
+  });
+
+  test("confirmed archive notice stays rendered and focused after revalidated props arrive", async () => {
+    const user = userEvent.setup();
+    const view = render(
+      <PlayerBoard {...baseProps({ habits: [dailyHabit] })} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Archive Stretch" }));
+    await user.click(
+      screen.getByRole("button", { name: "Confirm archive Stretch" }),
+    );
+
+    const noticeText =
+      "Stretch archived. Its history stays in Momentum and the calendar.";
+    const notice = await screen.findByRole("status");
+    expect(notice).toHaveTextContent(noticeText);
+    await waitFor(() => expect(notice).toHaveFocus());
+
+    // Simulate revalidatePath delivering archivedAt on the habit.
+    view.rerender(
+      <PlayerBoard
+        {...baseProps({
+          habits: [{ ...dailyHabit, archivedAt: TODAY }],
+        })}
+      />,
+    );
+
+    const habitsSection = screen.getByRole("region", { name: "Habits" });
+    const persisted = screen.getByRole("status");
+    expect(persisted).toBe(notice);
+    expect(persisted).toHaveTextContent(noticeText);
+    expect(persisted).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(persisted.closest("li")).toBeNull();
+    expect(habitsSection).toContainElement(persisted);
+    expect(archiveHabit).toHaveBeenCalledWith({ habitId: dailyHabit.id });
+  });
+
+  test("habit creation cannot double-submit and errors are shown with the title kept", async () => {
+    const user = userEvent.setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(createHabit).mockImplementationOnce(async () => {
+      await gate;
+      return null as never;
+    });
+    render(<PlayerBoard {...baseProps()} />);
+    const input = screen.getByLabelText(/New habit title/i);
+    await user.type(input, "Read #books");
+    const addButton = screen.getByRole("button", { name: "Add habit" });
+    await user.click(addButton);
+    // Second submission attempt while the first is in flight.
+    await user.keyboard("{Enter}");
+    expect(createHabit).toHaveBeenCalledTimes(1);
+    expect(addButton).toBeDisabled();
+    release();
+    await waitFor(() => expect(input).toHaveValue(""));
+  });
+
+  test("failed habit creation surfaces an alert, keeps the title, and re-enables submit", async () => {
+    const user = userEvent.setup();
+    vi.mocked(createHabit).mockRejectedValueOnce(
+      new Error("Server could not create the habit"),
+    );
+    render(<PlayerBoard {...baseProps()} />);
+    const input = screen.getByLabelText(/New habit title/i);
+    await user.type(input, "Read #books");
+    await user.click(screen.getByRole("button", { name: "Add habit" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Server could not create the habit");
+    expect(input).toHaveValue("Read #books");
+    expect(screen.getByRole("button", { name: "Add habit" })).toBeEnabled();
+  });
+
+  test("failed task creation surfaces an alert and keeps the title", async () => {
+    const user = userEvent.setup();
+    vi.mocked(createTask).mockRejectedValueOnce(
+      new Error("Task creation failed"),
+    );
+    render(<PlayerBoard {...baseProps()} />);
+    const input = screen.getByLabelText(/New task title/i);
+    await user.type(input, "Book race #fitness");
+    await user.click(screen.getByRole("button", { name: "Add task" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Task creation failed");
+    expect(input).toHaveValue("Book race #fitness");
   });
 
   test("tasks complete and reopen through the server actions", async () => {

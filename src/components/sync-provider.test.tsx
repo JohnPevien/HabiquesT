@@ -407,6 +407,66 @@ describe("SyncProvider offline queue (#7)", () => {
     expect(await screen.findByText(/waiting to sync/)).toBeVisible();
   });
 
+  test("a superseding action succeeding clears the stale error of the coalesced entry", async () => {
+    const user = userEvent.setup();
+    mockedSetOccurrence.mockRejectedValueOnce(new Error("locked day"));
+    setOnline(false);
+    renderProvider();
+    await user.click(screen.getByRole("button", { name: "Queue occurrence" }));
+    fireConnectivity(true);
+    expect(await screen.findByRole("alert")).toHaveTextContent("locked day");
+
+    // Player re-edits the same day (supersedes the failed entry) and it lands.
+    setOnline(false);
+    window.dispatchEvent(new Event("offline"));
+    await user.click(screen.getByRole("button", { name: "Queue rest" }));
+    fireConnectivity(true);
+
+    await waitFor(() => expect(mockedSetRest).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/waiting to sync/)).not.toBeInTheDocument(),
+    );
+  });
+
+  test("a failing superseding action replaces the stale alert and discards cleanly", async () => {
+    const user = userEvent.setup();
+    mockedSetOccurrence.mockRejectedValueOnce(new Error("A1 locked day"));
+    mockedSetRest.mockRejectedValueOnce(new Error("A2 locked day"));
+    setOnline(false);
+    renderProvider();
+
+    // A1 (occurrence) fails and surfaces an alert.
+    await user.click(screen.getByRole("button", { name: "Queue occurrence" }));
+    fireConnectivity(true);
+    const firstAlert = await screen.findByRole("alert");
+    expect(firstAlert).toHaveTextContent("A1 locked day");
+
+    // Player supersedes the same habit/day target with A2 (rest), which also fails.
+    fireConnectivity(false);
+    await user.click(screen.getByRole("button", { name: "Queue rest" }));
+    fireConnectivity(true);
+
+    await waitFor(() => expect(mockedSetRest).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
+    const onlyAlert = screen.getByRole("alert");
+    expect(onlyAlert).toHaveTextContent("A2 locked day");
+    expect(onlyAlert).not.toHaveTextContent("A1 locked day");
+
+    // Discard removes the still-queued A2 and leaves no orphaned A1 alert behind.
+    await user.click(
+      screen.getByRole("button", { name: /discard failed change/i }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText(/waiting to sync/)).not.toBeInTheDocument();
+    expect(localStorage.getItem("habiquest-offline-queue:player-a")).toBe("[]");
+    expect(mockedSetRest).toHaveBeenCalledTimes(1);
+  });
+
   test("reopening a task dispatches reopenTaskAction with queuedAt", async () => {
     const user = userEvent.setup();
     setOnline(false);

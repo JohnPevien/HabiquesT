@@ -39,6 +39,7 @@ import {
   flushQueueDetailed,
   loadQueue,
   queueStorageKey,
+  queueTargetKey,
   saveQueue,
   type QueueEntry,
   type QueuedAction,
@@ -256,12 +257,21 @@ export function SyncProvider({
         const next = [...result.remaining, ...addedDuring];
         store.setEntries(next);
         persist(next);
-        if (result.dispatched.length > 0) {
-          const doneIds = new Set(result.dispatched.map((e) => e.id));
-          store.setErrors(
-            store.getState().errors.filter((e) => !doneIds.has(e.entryId)),
+        const nextIds = new Set(next.map((e) => e.id));
+        const doneTargets = new Set(
+          result.dispatched.map((e) => queueTargetKey(e.action)),
+        );
+        // Retain storage warnings (no action) and errors for entries still
+        // queued whose targets were not just dispatched; drop stale alerts
+        // for coalesced-away entries or superseded targets.
+        const retainedErrors = store
+          .getState()
+          .errors.filter(
+            (e) =>
+              e.action === null ||
+              (nextIds.has(e.entryId) &&
+                !doneTargets.has(queueTargetKey(e.action))),
           );
-        }
         if (result.errors.length > 0) {
           const byId = new Map<string, QueueEntry>(
             snapshot.map((e) => [e.id, e]),
@@ -271,16 +281,23 @@ export function SyncProvider({
             message: err.message,
             action: byId.get(err.entryId)?.action ?? null,
           }));
+          const failedTargets = new Set<string>();
+          for (const failure of failures) {
+            if (failure.action) {
+              failedTargets.add(queueTargetKey(failure.action));
+            }
+          }
           store.setErrors([
-            ...store
-              .getState()
-              .errors.filter(
-                (e) => !failures.some((f) => f.entryId === e.entryId),
-              ),
+            ...retainedErrors.filter(
+              (e) =>
+                !failures.some((f) => f.entryId === e.entryId) &&
+                !(e.action && failedTargets.has(queueTargetKey(e.action))),
+            ),
             ...failures,
           ]);
           return;
         }
+        store.setErrors(retainedErrors);
         if (addedDuring.length === 0) return;
         // Writes queued during the flush: loop to coalesce and dispatch them.
       }

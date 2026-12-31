@@ -5,7 +5,7 @@
 // the first excluded day) are read-only except for extending; extending
 // must move the end forward beyond BOTH today and the current end date.
 
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import type * as React from "react";
 import { Plus } from "lucide-react";
 
@@ -44,6 +44,20 @@ export function CampaignCard({
     null,
   );
   const [pending, startTransition] = useTransition();
+  const completeButtonRef = useRef<HTMLButtonElement>(null);
+  const archiveButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusRef = useRef<"complete" | "archive" | null>(null);
+
+  useEffect(() => {
+    if (confirming === null && returnFocusRef.current) {
+      const target =
+        returnFocusRef.current === "complete"
+          ? completeButtonRef.current
+          : archiveButtonRef.current;
+      returnFocusRef.current = null;
+      target?.focus();
+    }
+  }, [confirming]);
 
   function extend(event: React.FormEvent) {
     event.preventDefault();
@@ -145,6 +159,7 @@ export function CampaignCard({
           {status === "active" && confirming === null ? (
             <div className="flex flex-wrap gap-2">
               <Button
+                ref={completeButtonRef}
                 variant="outline"
                 size="sm"
                 aria-label={`Complete ${campaign.title} early`}
@@ -153,6 +168,7 @@ export function CampaignCard({
                 Complete early
               </Button>
               <Button
+                ref={archiveButtonRef}
                 variant="ghost"
                 size="sm"
                 aria-label={`Archive ${campaign.title}`}
@@ -170,7 +186,10 @@ export function CampaignCard({
               confirmAriaLabel={`Confirm complete ${campaign.title} early`}
               cancelAriaLabel={`Cancel complete ${campaign.title}`}
               onConfirm={() => runConfirmed("complete")}
-              onCancel={() => setConfirming(null)}
+              onCancel={() => {
+                returnFocusRef.current = "complete";
+                setConfirming(null);
+              }}
             />
           ) : null}
           {confirming === "archive" ? (
@@ -180,7 +199,10 @@ export function CampaignCard({
               confirmAriaLabel={`Confirm archive ${campaign.title}`}
               cancelAriaLabel={`Cancel archive ${campaign.title}`}
               onConfirm={() => runConfirmed("archive")}
-              onCancel={() => setConfirming(null)}
+              onCancel={() => {
+                returnFocusRef.current = "archive";
+                setConfirming(null);
+              }}
             />
           ) : null}
           <FormError message={error} />

@@ -742,3 +742,104 @@ export async function deleteTask(input: { taskId: string }) {
     .where(and(eq(tasks.id, input.taskId), eq(tasks.userId, userId)));
   revalidatePath("/");
 }
+
+// ---------------------------------------------------------------------------
+// Setup wizard — one-shot goal + first action (no interactive transactions:
+// neon-http cannot run them, so validate upfront and compensate on failure)
+// ---------------------------------------------------------------------------
+
+export async function completeSetup(input: {
+  goalTitle: string;
+  tags: string[];
+  campaignId?: string;
+  action:
+    | { kind: "habit"; title: string; effort?: Effort; schedule?: Schedule }
+    | { kind: "task"; title: string; effort?: Effort; dueDate?: string | null };
+}) {
+  const { userId, timezone } = await actingAs();
+  const goalTitle = validateTitle(input.goalTitle, "Goal title");
+  const tags = normalizeTags(input.tags ?? []);
+  const today = todayIn(timezone);
+  if (input.campaignId) {
+    const campaign = await loadOwnedCampaign(userId, input.campaignId);
+    assertCampaignJoinable(campaign, today);
+  }
+
+  const actionTitle = validateTitle(
+    input.action.title,
+    input.action.kind === "habit" ? "Habit title" : "Task title",
+  );
+  const actionEffort = validateEffort(
+    input.action.effort ?? (input.action.kind === "habit" ? "medium" : "small"),
+  );
+  const validatedAction =
+    input.action.kind === "habit"
+      ? {
+          kind: "habit" as const,
+          title: actionTitle,
+          effort: actionEffort,
+          schedule: validateSchedule(
+            input.action.schedule ?? { kind: "daily" },
+          ),
+        }
+      : {
+          kind: "task" as const,
+          title: actionTitle,
+          effort: actionEffort,
+          dueDate:
+            input.action.dueDate == null
+              ? null
+              : validateDayKey(input.action.dueDate),
+        };
+
+  const [goal] = await db
+    .insert(goals)
+    .values({
+      userId,
+      title: goalTitle,
+      watchedTags: tags,
+      ...(input.campaignId ? { campaignId: input.campaignId } : {}),
+      createdAt: today,
+    })
+    .returning();
+
+  try {
+    if (validatedAction.kind === "habit") {
+      const [habit] = await db
+        .insert(habits)
+        .values({
+          userId,
+          title: validatedAction.title,
+          tags,
+          effort: validatedAction.effort,
+          schedule: validatedAction.schedule,
+          scheduleHistory: [
+            { from: today, schedule: validatedAction.schedule },
+          ],
+          createdAt: today,
+        })
+        .returning();
+      revalidatePath("/");
+      return { goal, habit };
+    }
+    const [task] = await db
+      .insert(tasks)
+      .values({
+        userId,
+        title: validatedAction.title,
+        tags,
+        effort: validatedAction.effort,
+        dueDate: validatedAction.dueDate,
+        createdAt: today,
+      })
+      .returning();
+    revalidatePath("/");
+    return { goal, task };
+  } catch (error) {
+    await db
+      .delete(goals)
+      .where(and(eq(goals.id, goal.id), eq(goals.userId, userId)))
+      .catch(() => undefined);
+    throw error;
+  }
+}

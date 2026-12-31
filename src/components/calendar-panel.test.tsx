@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -9,7 +9,7 @@ import {
 } from "@/components/calendar-panel";
 import { SyncProvider } from "@/components/sync-provider";
 import type { Habit, Occurrence } from "@/lib/engine";
-import { addLocalDays } from "@/lib/local-time";
+import { addLocalDays, weekStartDayKey } from "@/lib/local-time";
 
 vi.mock("@/app/actions", () => ({
   setOccurrence: vi.fn(async () => {}),
@@ -54,6 +54,11 @@ const archivedHabit = habit({
   id: "h-archived",
   title: "Old habit",
   archivedAt: TODAY,
+});
+const weeklyHabit = habit({
+  id: "h-weekly",
+  title: "Swim",
+  schedule: { kind: "times-per-week", count: 3 },
 });
 
 function occ(
@@ -211,29 +216,198 @@ describe("CalendarPanel archived history and scheduling", () => {
   });
 });
 
-describe("CalendarPanel missed cells and rest undo", () => {
-  test("closed scheduled days without an entry read missed; unscheduled read not scheduled", () => {
+describe("CalendarPanel history accessibility and weekly cells", () => {
+  test("heatmap cells are not tab stops; per-habit history details carry the statuses", async () => {
+    const user = userEvent.setup();
     render(
       <CalendarPanel
-        {...baseProps({ habits: [dailyHabit, unscheduledHabit] })}
+        {...baseProps({
+          habits: [dailyHabit, unscheduledHabit, weeklyHabit],
+          occurrences: [
+            occ({
+              habitId: "h-weekly",
+              date: YESTERDAY,
+              metCount: 1,
+              targetCount: 3,
+              status: "partial",
+            }),
+          ],
+        })}
       />,
     );
+    // No per-cell buttons inside the heatmap table (28 tab stops avoided).
+    const table = screen.getByRole("table");
+    expect(within(table).queryAllByRole("button")).toHaveLength(0);
+
+    // Read-only history detail per habit exposes text statuses once opened.
+    await user.click(screen.getByText("Stretch — last 2 days"));
+    expect(screen.getByText(new RegExp(`${YESTERDAY}: missed`))).toBeVisible();
+    await user.click(screen.getByText("Pub quiz — last 2 days"));
     expect(
-      screen.getByRole("button", {
-        name: new RegExp(`Stretch — ${YESTERDAY}: missed`),
+      screen.getByText(new RegExp(`${YESTERDAY}: not scheduled`)),
+    ).toBeVisible();
+    // Weekly: an empty day is "no entry", a positive entry is a logged
+    // count — never a red daily miss or partial daily quota.
+    await user.click(screen.getByText("Swim — last 2 days"));
+    expect(screen.getByText(new RegExp(`${TODAY}: no entry`))).toBeVisible();
+    expect(
+      screen.getByText(new RegExp(`${YESTERDAY}: logged 1`)),
+    ).toBeVisible();
+    expect(screen.queryByText(/partially done/)).not.toBeInTheDocument();
+  });
+
+  test("day picker selects a correction-window day for the detail", async () => {
+    const user = userEvent.setup();
+    render(<CalendarPanel {...baseProps()} />);
+    expect(
+      screen.queryByRole("button", { name: `Mark Stretch on ${YESTERDAY}` }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: YESTERDAY }));
+    expect(
+      screen.getByRole("button", { name: `Mark Stretch on ${YESTERDAY}` }),
+    ).toBeVisible();
+  });
+
+  test("weekly detail shows logged count and aggregated week progress, not a daily miss", async () => {
+    const user = userEvent.setup();
+    const weekStart = weekStartDayKey(TODAY, 1);
+    const entries = new Map<string, number>();
+    entries.set(weekStart, 1);
+    entries.set(TODAY, 1);
+    const occurrences = [...entries.entries()].map(([date, metCount]) =>
+      occ({
+        habitId: "h-weekly",
+        date,
+        metCount,
+        targetCount: 3,
+        status: "partial",
       }),
+    );
+    const weekTotal = [...entries.values()].reduce((a, b) => a + b, 0);
+    render(
+      <CalendarPanel
+        {...baseProps({
+          habits: [weeklyHabit],
+          occurrences,
+          weekStart: 1,
+        })}
+      />,
+    );
+    expect(screen.getByText(`Logged 1`)).toBeVisible();
+    expect(screen.getByText(`${weekTotal} of 3 this week`)).toBeVisible();
+    expect(screen.queryByText("Missed")).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", {
+        name: `Increase Swim count on ${TODAY}`,
+      }),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(setOccurrence)).toHaveBeenCalledWith({
+        habitId: "h-weekly",
+        date: TODAY,
+        metCount: 2,
+      }),
+    );
+  });
+
+  test("weekly habit created today renders yesterday as not scheduled in history", async () => {
+    const user = userEvent.setup();
+    const newWeeklyHabit = habit({
+      id: "h-weekly-new",
+      title: "Row",
+      schedule: { kind: "times-per-week", count: 3 },
+      createdAt: TODAY,
+    });
+    render(<CalendarPanel {...baseProps({ habits: [newWeeklyHabit] })} />);
+    await user.click(screen.getByText("Row — last 2 days"));
+    expect(
+      screen.getByText(new RegExp(`${YESTERDAY}: not scheduled`)),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", {
-        name: new RegExp(`Pub quiz — ${YESTERDAY}: not scheduled`),
-      }),
-    ).toBeVisible();
-    // Today is still open for a scheduled habit with no entry.
-    expect(
-      screen.getByRole("button", {
-        name: new RegExp(`Stretch — ${TODAY}: pending today`),
-      }),
-    ).toBeVisible();
+      screen.queryByText(new RegExp(`${YESTERDAY}: no entry`)),
+    ).not.toBeInTheDocument();
+  });
+
+  test("weekStart 0 vs 1 buckets weekly progress by the passed week start", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-09-27T15:00:00Z"));
+      const sundayWeeklyHabit = habit({
+        id: "h-weekly-sunday",
+        title: "Swim",
+        schedule: { kind: "times-per-week", count: 3 },
+        createdAt: "2026-09-01",
+      });
+      const occurrences = [
+        occ({
+          habitId: "h-weekly-sunday",
+          date: "2026-09-26",
+          metCount: 1,
+          targetCount: 3,
+          status: "partial",
+        }),
+        occ({
+          habitId: "h-weekly-sunday",
+          date: "2026-09-27",
+          metCount: 1,
+          targetCount: 3,
+          status: "partial",
+        }),
+      ];
+      const sharedProps: CalendarPanelProps = {
+        habits: [sundayWeeklyHabit],
+        occurrences,
+        timezone: "UTC",
+        dayKeys: ["2026-09-26", "2026-09-27"],
+        todayKey: "2026-09-27",
+      };
+
+      const mondayStart = render(
+        <CalendarPanel {...sharedProps} weekStart={1} />,
+      );
+      expect(screen.getByText("2 of 3 this week")).toBeVisible();
+      mondayStart.unmount();
+
+      render(<CalendarPanel {...sharedProps} weekStart={0} />);
+      expect(screen.getByText("1 of 3 this week")).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("selecting a previous-week day labels weekly progress as that week, not this week", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-09-28T12:00:00Z")); // Monday
+      const user = userEvent.setup();
+      const sunday = "2026-09-27";
+      render(
+        <CalendarPanel
+          {...baseProps({
+            habits: [weeklyHabit],
+            todayKey: "2026-09-28",
+            weekStart: 1,
+            dayKeys: ["2026-09-26", sunday, "2026-09-28"],
+            occurrences: [
+              occ({
+                habitId: "h-weekly",
+                date: sunday,
+                metCount: 2,
+                targetCount: 3,
+                status: "partial",
+              }),
+            ],
+          })}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: sunday }));
+
+      expect(screen.getByText("2 of 3 that week")).toBeVisible();
+      expect(screen.queryByText(/of 3 this week/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("quota rest days offer Undo rest in the day detail", async () => {

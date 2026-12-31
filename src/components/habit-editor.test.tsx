@@ -118,7 +118,7 @@ describe("HabitEditor", () => {
     );
   });
 
-  test("archiving calls archiveHabit with the habit id", async () => {
+  test("archive requires confirmation; confirming calls archiveHabit", async () => {
     const user = userEvent.setup();
     render(<HabitEditor habit={HABIT} />);
 
@@ -126,9 +126,77 @@ describe("HabitEditor", () => {
       screen.getByRole("button", { name: /archive morning run/i }),
     );
 
+    // First click only opens the confirmation — nothing is archived yet.
+    expect(archiveHabit).not.toHaveBeenCalled();
+    expect(screen.getByText(/archive morning run\?/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/can’t be undone|can't be undone/i),
+    ).toBeInTheDocument();
+    // The collapsed helper and the confirmation both state this.
+    expect(screen.getAllByText(/history stays/i).length).toBeGreaterThan(0);
+
+    await user.click(
+      screen.getByRole("button", { name: /confirm archive morning run/i }),
+    );
+
     await waitFor(() =>
       expect(archiveHabit).toHaveBeenCalledWith({ habitId: "h1" }),
     );
+  });
+
+  test("cancelling archive focuses Cancel, then restores focus to Archive", async () => {
+    const user = userEvent.setup();
+    render(<HabitEditor habit={HABIT} />);
+
+    const archiveButton = screen.getByRole("button", {
+      name: /archive morning run/i,
+    });
+    await user.click(archiveButton);
+
+    const cancelButton = screen.getByRole("button", { name: /cancel/i });
+    expect(cancelButton).toHaveFocus();
+
+    await user.click(cancelButton);
+
+    expect(archiveHabit).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: /confirm archive morning run/i }),
+    ).not.toBeInTheDocument();
+    expect(archiveButton).toHaveFocus();
+    expect(screen.getByText("Morning run")).toBeInTheDocument();
+  });
+
+  test("clicking Edit after Archive and then Cancel does not reopen archive confirmation", async () => {
+    const user = userEvent.setup();
+    render(<HabitEditor habit={HABIT} />);
+
+    await user.click(
+      screen.getByRole("button", { name: "Archive Morning run" }),
+    );
+    expect(
+      screen.getByRole("group", { name: "Confirm archiving Morning run" }),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Edit Morning run" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(
+      screen.queryByRole("group", { name: "Confirm archiving Morning run" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Confirm archive Morning run" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("schedule hint says changes apply tomorrow when today is already recorded", async () => {
+    const user = userEvent.setup();
+    render(<HabitEditor habit={HABIT} />);
+
+    await user.click(screen.getByRole("button", { name: /edit morning run/i }));
+
+    expect(
+      screen.getByText(/tomorrow if today is already recorded/i),
+    ).toBeInTheDocument();
   });
 
   test("cancel discards edits without calling updateHabit", async () => {

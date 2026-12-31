@@ -70,11 +70,16 @@ export default async function Home() {
   return (
     <SyncProvider key={view.playerId ?? "signed-out"} playerId={view.playerId}>
       {view.signedIn ? (
-        <p className="mx-auto w-full max-w-5xl px-4 pt-6 text-xs text-muted-foreground sm:px-6">
-          Today <time dateTime={todayKey}>{todayKey}</time> · Timezone{" "}
-          {view.timezone} · Week starts{" "}
-          {view.weekStart === 0 ? "Sunday" : "Monday"}
-        </p>
+        <section
+          aria-label="Today and timezone"
+          className="mx-auto w-full max-w-5xl px-4 pt-6 sm:px-6"
+        >
+          <p className="text-xs text-muted-foreground">
+            Today <time dateTime={todayKey}>{todayKey}</time> · Timezone{" "}
+            {view.timezone} · Week starts{" "}
+            {view.weekStart === 0 ? "Sunday" : "Monday"}
+          </p>
+        </section>
       ) : null}
       <PlayerBoard
         mode={mode}
@@ -144,6 +149,7 @@ export default async function Home() {
           timezone={view.timezone}
           dayKeys={dayKeys}
           todayKey={todayKey}
+          weekStart={view.weekStart}
         />
       ) : null}
     </SyncProvider>

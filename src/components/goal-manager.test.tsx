@@ -415,11 +415,19 @@ describe("GoalManager goal actions", () => {
     await user.click(card.getByRole("button", { name: /remove Meditate/i }));
     expect(deleteGoal).not.toHaveBeenCalled();
     expect(card.getByText(/Delete “Meditate”/)).toBeInTheDocument();
+    // Focus lands on Cancel (the safe choice) when the prompt opens.
+    expect(
+      card.getByRole("button", { name: /cancel delete Meditate/i }),
+    ).toHaveFocus();
 
     await user.click(
       card.getByRole("button", { name: /cancel delete Meditate/i }),
     );
     expect(deleteGoal).not.toHaveBeenCalled();
+    // Cancelling returns focus to the Remove trigger.
+    expect(
+      card.getByRole("button", { name: /remove Meditate/i }),
+    ).toHaveFocus();
     expect(card.queryByText(/Delete “Meditate”/)).not.toBeInTheDocument();
 
     await user.click(card.getByRole("button", { name: /remove Meditate/i }));
@@ -494,6 +502,19 @@ describe("GoalManager campaign actions", () => {
       card.getByRole("button", { name: /complete Spring Push early/i }),
     );
     expect(completeCampaign).not.toHaveBeenCalled();
+    expect(
+      card.getByRole("button", { name: /cancel complete Spring Push/i }),
+    ).toHaveFocus();
+    await user.click(
+      card.getByRole("button", { name: /cancel complete Spring Push/i }),
+    );
+    expect(completeCampaign).not.toHaveBeenCalled();
+    expect(
+      card.getByRole("button", { name: /complete Spring Push early/i }),
+    ).toHaveFocus();
+    await user.click(
+      card.getByRole("button", { name: /complete Spring Push early/i }),
+    );
     await user.click(
       card.getByRole("button", {
         name: /confirm complete Spring Push early/i,

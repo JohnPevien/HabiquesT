@@ -13,11 +13,12 @@ import { Check, Minus, Moon, Plus } from "lucide-react";
 import { setOccurrence, setRest } from "@/app/actions";
 import { useSync } from "@/components/sync-provider";
 import { Button } from "@/components/ui/button";
-import { correctionWindowDates } from "@/lib/local-time";
+import { addDaysToDayKey, correctionWindowDates } from "@/lib/local-time";
 import {
   isScheduledOn,
   scheduleForDay,
   targetCountForSchedule,
+  weekStartDayKey,
   type Habit,
   type Occurrence,
 } from "@/lib/engine";
@@ -32,6 +33,8 @@ export interface CalendarPanelProps {
   /** Day keys present in the visible grid — server computes with today's date. */
   dayKeys: string[];
   todayKey: string;
+  /** Profile week start for weekly aggregation (defaults to Monday). */
+  weekStart?: 0 | 1;
 }
 
 interface OccurrenceOverlay {
@@ -46,6 +49,7 @@ export function CalendarPanel({
   timezone,
   dayKeys,
   todayKey,
+  weekStart = 1,
 }: CalendarPanelProps) {
   const [, startTransition] = useTransition();
   const sync = useSync();
@@ -130,6 +134,9 @@ export function CalendarPanel({
   if (habits.length === 0) return null;
 
   const editable = editableDays.has(selectedDay);
+  const isCurrentWeek =
+    weekStartDayKey(selectedDay, weekStart) ===
+    weekStartDayKey(todayKey, weekStart);
 
   function applyCount(habit: Habit, nextCount: number) {
     startTransition(async () => {
@@ -170,12 +177,20 @@ export function CalendarPanel({
         Last 28 days
       </h2>
 
-      {/* Heatmap — the 28-day non-punitive trend (ADR: momentum horizon) */}
+      {/*
+        Heatmap — the 28-day non-punitive trend (ADR: momentum horizon).
+        Cells are visual only (aria-hidden spans): 28 days × habits of
+        buttons would bury keyboard and screen-reader users. Statuses live
+        in the read-only per-habit history details below, and recent days
+        are chosen with the day picker in the detail panel.
+      */}
       <div className="overflow-x-auto">
         <table className="w-full border-separate border-spacing-y-1 text-xs">
           <caption className="sr-only">
-            Habit adherence over the last 28 days. Green: met. Amber: partial.
-            Red: missed. Blue: rest day. Select a recent day to correct it.
+            Habit adherence over the last {dayKeys.length} days. Green: met.
+            Amber: partial. Red: missed. Blue: rest day. Text statuses are in
+            the history details below; use the day picker to correct a recent
+            day.
           </caption>
           <thead>
             <tr>
@@ -200,26 +215,18 @@ export function CalendarPanel({
                   {habit.title}
                 </th>
                 <td>
-                  <div className="flex gap-0.5">
+                  <div className="flex gap-0.5" aria-hidden="true">
                     {dayKeys.map((dayKey) => {
                       const occ =
                         occByHabitAndDate.get(`${habit.id}:${dayKey}`) ?? null;
                       const state = cellState(habit, occ, dayKey, todayKey);
-                      const cellEditable =
-                        editableDays.has(dayKey) &&
-                        isScheduledOn(habit, dayKey);
                       const isToday = dayKey === todayKey;
                       return (
-                        <button
+                        <span
                           key={dayKey}
-                          type="button"
-                          aria-label={`${habit.title} — ${dayKey}${state.label ? `: ${state.label}` : ""}${cellEditable ? " (editable)" : ""}`}
-                          onClick={() => cellEditable && setSelectedDay(dayKey)}
-                          disabled={!cellEditable}
                           className={cn(
-                            "size-3.5 shrink-0 rounded-[4px] border border-transparent outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
+                            "size-3.5 shrink-0 rounded-[4px] border border-transparent",
                             state.className,
-                            cellEditable && "cursor-pointer hover:scale-110",
                             isToday && "ring-2 ring-ring/60",
                           )}
                         />
@@ -233,12 +240,61 @@ export function CalendarPanel({
         </table>
       </div>
 
+      {/* Read-only history: one keyboard/SR-friendly detail per habit. */}
+      <div className="mt-3 space-y-1">
+        {habits.map((habit) => (
+          <details
+            key={habit.id}
+            className="rounded-lg border bg-card px-3 py-2 text-xs"
+          >
+            <summary className="cursor-pointer font-medium">
+              {habit.title} — last {dayKeys.length} days
+            </summary>
+            <ul className="mt-2 grid gap-1 text-muted-foreground">
+              {dayKeys.map((dayKey) => {
+                const occ =
+                  occByHabitAndDate.get(`${habit.id}:${dayKey}`) ?? null;
+                const state = cellState(habit, occ, dayKey, todayKey);
+                return (
+                  <li key={dayKey}>
+                    {dayKey}: {state.label || "not scheduled"}
+                  </li>
+                );
+              })}
+            </ul>
+          </details>
+        ))}
+      </div>
+
       {/* Day detail + correction */}
       <div className="mt-4 rounded-xl border bg-card p-4">
         <p className="mb-2 text-sm font-medium">
           {selectedDay === todayKey ? "Today" : selectedDay}
           {!editable ? " — locked" : ""}
         </p>
+        <div
+          role="group"
+          aria-label="Choose day to review"
+          className="mb-3 flex flex-wrap gap-2"
+        >
+          {[
+            todayKey,
+            addDaysToDayKey(todayKey, -1),
+            addDaysToDayKey(todayKey, -2),
+          ]
+            .filter((day) => editableDays.has(day))
+            .map((day) => (
+              <Button
+                key={day}
+                variant={day === selectedDay ? "default" : "outline"}
+                size="sm"
+                aria-pressed={day === selectedDay}
+                onPress={() => setSelectedDay(day)}
+              >
+                {day === todayKey ? "Today" : day}
+              </Button>
+            ))}
+        </div>
         <ul className="grid gap-2">
           {selectedOccs.map(({ habit, occ }) => {
             const met = occ?.metCount ?? 0;
@@ -248,6 +304,28 @@ export function CalendarPanel({
               occ?.targetCount && occ.targetCount > 0
                 ? occ.targetCount
                 : targetCountForSchedule(schedule) || 1;
+            const isWeekly = schedule.kind === "times-per-week";
+            const weekProgress = isWeekly
+              ? Math.min(
+                  [...occByHabitAndDate.values()]
+                    .filter(
+                      (o) =>
+                        o.habitId === habit.id &&
+                        !o.isRest &&
+                        isScheduledOn(habit, o.date) &&
+                        scheduleForDay(habit, o.date).kind ===
+                          "times-per-week" &&
+                        o.date >= weekStartDayKey(selectedDay, weekStart) &&
+                        o.date <=
+                          addDaysToDayKey(
+                            weekStartDayKey(selectedDay, weekStart),
+                            6,
+                          ),
+                    )
+                    .reduce((sum, o) => sum + Math.max(o.metCount ?? 0, 0), 0),
+                  schedule.count,
+                )
+              : 0;
             return (
               <li key={habit.id} className="flex items-center gap-3 text-sm">
                 <span className="min-w-0 flex-1 truncate">{habit.title}</span>
@@ -256,12 +334,33 @@ export function CalendarPanel({
                     "text-xs",
                     rest && "text-primary",
                     !rest && met > 0 && "text-primary",
-                    !rest && occ && met === 0 && "text-destructive",
+                    !isWeekly &&
+                      !rest &&
+                      occ &&
+                      met === 0 &&
+                      "text-destructive",
                     !occ && "text-muted-foreground",
                   )}
                 >
-                  {rest ? "Rest" : occ ? (met > 0 ? "Done" : "Missed") : "—"}
+                  {rest
+                    ? "Rest"
+                    : isWeekly
+                      ? met > 0
+                        ? `Logged ${met}`
+                        : "No entry"
+                      : occ
+                        ? met > 0
+                          ? "Done"
+                          : "Missed"
+                        : "—"}
                 </span>
+                {isWeekly ? (
+                  <span className="text-xs text-muted-foreground">
+                    {`${weekProgress} of ${schedule.count} ${
+                      isCurrentWeek ? "this week" : "that week"
+                    }`}
+                  </span>
+                ) : null}
                 {editable ? (
                   <span className="flex items-center gap-1">
                     {targetCount > 1 ? (
@@ -286,7 +385,9 @@ export function CalendarPanel({
                             <Minus aria-hidden className="size-3.5" />
                           </Button>
                           <span className="min-w-11 text-center text-xs tabular-nums">
-                            {`${met} of ${targetCount}`}
+                            {isWeekly
+                              ? `${met} logged`
+                              : `${met} of ${targetCount}`}
                           </span>
                           <Button
                             aria-label={`Increase ${habit.title} count on ${selectedDay}`}
@@ -352,6 +453,19 @@ function cellState(
   const archivedDay = habit.archivedAt?.slice(0, 10);
   if (archivedDay && dayKey >= archivedDay) {
     return { className: "bg-muted/40", label: "not scheduled" };
+  }
+  // Weekly quotas are not daily commitments: an empty day is simply no
+  // entry logged, and a positive entry is a logged count — never a red
+  // daily miss or a partial daily quota.
+  if (scheduleForDay(habit, dayKey).kind === "times-per-week") {
+    if (occ?.isRest) return { className: "bg-primary/30", label: "rest day" };
+    if (occ && occ.metCount !== null && occ.metCount > 0) {
+      return { className: "bg-primary/70", label: `logged ${occ.metCount}` };
+    }
+    if (!isScheduledOn(habit, dayKey)) {
+      return { className: "bg-muted", label: "not scheduled" };
+    }
+    return { className: "bg-muted", label: "no entry" };
   }
   if (!occ) {
     // A scheduled day that closed with no entry is a miss, not a gap;

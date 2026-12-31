@@ -7,7 +7,7 @@
 // of calling Server Actions directly; pending entries overlay the board
 // immediately so offline edits — including toggling again — stay visible.
 
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import {
   Check,
@@ -36,6 +36,7 @@ import {
   isScheduledOn,
   scheduleForDay,
   targetCountForSchedule,
+  weekStartDayKey,
   type Campaign,
   type Effort,
   type Goal,
@@ -43,6 +44,7 @@ import {
   type Occurrence,
   type Schedule,
 } from "@/lib/engine";
+import { addDaysToDayKey } from "@/lib/local-time";
 import { coalescedEntries } from "@/lib/offline-queue";
 import type { ModeCopy, ModeId } from "@/lib/modes";
 import { MODES, MODE_IDS } from "@/lib/modes";
@@ -122,6 +124,22 @@ export function PlayerBoard(props: PlayerBoardProps) {
   const sync = useSync();
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newHabitTitle, setNewHabitTitle] = useState("");
+  // Creation guards: a synchronous ref blocks double submission (Enter key
+  // can re-fire submit while the button is still enabling), submitting
+  // state disables the button, and failures surface instead of vanishing.
+  const habitSubmitRef = useRef(false);
+  const [habitSubmitting, setHabitSubmitting] = useState(false);
+  const [habitCreateError, setHabitCreateError] = useState<string | null>(null);
+  const taskSubmitRef = useRef(false);
+  const [taskSubmitting, setTaskSubmitting] = useState(false);
+  const [taskCreateError, setTaskCreateError] = useState<string | null>(null);
+  // Board-owned archive confirmation survives HabitEditor unmounting when
+  // revalidated server props remove the archived habit from editableHabits.
+  const [archivedNotice, setArchivedNotice] = useState<string | null>(null);
+  const archivedNoticeRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (archivedNotice !== null) archivedNoticeRef.current?.focus();
+  }, [archivedNotice]);
   // Pending offline edits (latest per target) overlay the server
   // occurrences, so a queued edit stays reflected and a second click
   // correctly toggles from the reflected value. The page always wraps
@@ -400,6 +418,35 @@ export function PlayerBoard(props: PlayerBoardProps) {
                 occ?.targetCount && occ.targetCount > 0
                   ? occ.targetCount
                   : targetCountForSchedule(schedule) || 1;
+              // Weekly quotas aggregate logged counts from days on a
+              // times-per-week schedule in the profile week; today's entry
+              // is only today's logged count.
+              const isWeekly = schedule.kind === "times-per-week";
+              const weekProgress = isWeekly
+                ? Math.min(
+                    effectiveOccs
+                      .filter(
+                        (o) =>
+                          o.habitId === habit.id &&
+                          !o.isRest &&
+                          isScheduledOn(habit, o.date) &&
+                          scheduleForDay(habit, o.date).kind ===
+                            "times-per-week" &&
+                          o.date >=
+                            weekStartDayKey(todayKey, props.weekStart) &&
+                          o.date <=
+                            addDaysToDayKey(
+                              weekStartDayKey(todayKey, props.weekStart),
+                              6,
+                            ),
+                      )
+                      .reduce(
+                        (sum, o) => sum + Math.max(o.metCount ?? 0, 0),
+                        0,
+                      ),
+                    schedule.count,
+                  )
+                : 0;
               return (
                 <li
                   key={habit.id}
@@ -423,7 +470,11 @@ export function PlayerBoard(props: PlayerBoardProps) {
                     ) : (
                       <span className="flex items-center gap-1">
                         <Button
-                          aria-label={`Decrease ${habit.title} count`}
+                          aria-label={
+                            isWeekly
+                              ? `Decrease ${habit.title} count today`
+                              : `Decrease ${habit.title} count`
+                          }
                           variant="outline"
                           size="icon-sm"
                           isDisabled={met <= 0}
@@ -432,10 +483,16 @@ export function PlayerBoard(props: PlayerBoardProps) {
                           <Minus aria-hidden className="size-3.5" />
                         </Button>
                         <span className="min-w-11 text-center text-sm tabular-nums">
-                          {`${met} of ${targetCount}`}
+                          {isWeekly
+                            ? `${met} today`
+                            : `${met} of ${targetCount}`}
                         </span>
                         <Button
-                          aria-label={`Increase ${habit.title} count`}
+                          aria-label={
+                            isWeekly
+                              ? `Increase ${habit.title} count today`
+                              : `Increase ${habit.title} count`
+                          }
                           variant="outline"
                           size="icon-sm"
                           isDisabled={met >= targetCount}
@@ -474,6 +531,11 @@ export function PlayerBoard(props: PlayerBoardProps) {
                       {habit.tags.map((t) => `#${t}`).join(" ")} ·{" "}
                       {describeSchedule(schedule)}
                     </p>
+                    {isWeekly ? (
+                      <p className="text-xs text-muted-foreground">
+                        {weekProgress} of {schedule.count} this week
+                      </p>
+                    ) : null}
                   </div>
                   <Button
                     aria-label={`Mark ${habit.title} as rest today`}
@@ -492,18 +554,36 @@ export function PlayerBoard(props: PlayerBoardProps) {
           className="mt-3 flex flex-wrap gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!newHabitTitle.trim()) return;
+            if (habitSubmitRef.current) return;
+            const tags =
+              newHabitTitle.match(/#(\S+)/g)?.map((t) => t.slice(1)) ?? [];
+            const title = newHabitTitle.replace(/\s*#\S+/g, "").trim();
+            if (!title) {
+              setHabitCreateError("Give the habit a title before adding it.");
+              return;
+            }
+            habitSubmitRef.current = true;
+            setHabitSubmitting(true);
+            setHabitCreateError(null);
             startTransition(async () => {
-              const tags =
-                newHabitTitle.match(/#(\S+)/g)?.map((t) => t.slice(1)) ?? [];
-              const title = newHabitTitle.replace(/\s*#\S+/g, "").trim();
-              await createHabit({
-                title,
-                tags: tags.length ? tags : ["general"],
-                effort: "medium",
-                schedule: { kind: "daily" },
-              });
-              setNewHabitTitle("");
+              try {
+                await createHabit({
+                  title,
+                  tags: tags.length ? tags : ["general"],
+                  effort: "medium",
+                  schedule: { kind: "daily" },
+                });
+                setNewHabitTitle("");
+              } catch (error) {
+                setHabitCreateError(
+                  error instanceof Error && error.message
+                    ? error.message
+                    : "Could not create the habit. Try again.",
+                );
+              } finally {
+                habitSubmitRef.current = false;
+                setHabitSubmitting(false);
+              }
             });
           }}
         >
@@ -519,24 +599,47 @@ export function PlayerBoard(props: PlayerBoardProps) {
           />
           <button
             type="submit"
-            disabled={!newHabitTitle.trim()}
+            disabled={habitSubmitting || !newHabitTitle.trim()}
             className={buttonVariants({ size: "sm" })}
           >
             <Plus aria-hidden className="size-3.5" /> Add habit
           </button>
+          {habitCreateError ? (
+            <p role="alert" className="basis-full text-sm text-destructive">
+              {habitCreateError}
+            </p>
+          ) : null}
         </form>
       </section>
 
       {/* Habit editors — every non-archived habit, scheduled today or not */}
-      {editableHabits.length > 0 ? (
+      {editableHabits.length > 0 || archivedNotice !== null ? (
         <section aria-labelledby="habit-editors-h" className="mb-10">
           <h2 id="habit-editors-h" className="mb-3 text-lg font-semibold">
             Habits
           </h2>
+          {archivedNotice !== null ? (
+            <p
+              ref={archivedNoticeRef}
+              tabIndex={-1}
+              role="status"
+              className="mb-3 text-sm outline-none"
+            >
+              {archivedNotice}
+            </p>
+          ) : null}
           <ul className="grid gap-2">
             {editableHabits.map((habit) => (
               <li key={habit.id}>
-                <HabitEditor habit={habit} />
+                <HabitEditor
+                  habit={habit}
+                  onArchived={(title) =>
+                    setArchivedNotice(
+                      title +
+                        " archived. Its history stays in Momentum and the calendar.",
+                    )
+                  }
+                />
               </li>
             ))}
           </ul>
@@ -601,18 +704,36 @@ export function PlayerBoard(props: PlayerBoardProps) {
           className="mt-3 flex flex-wrap gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!newTaskTitle.trim()) return;
+            if (taskSubmitRef.current) return;
             const tags =
               newTaskTitle.match(/#(\S+)/g)?.map((t) => t.slice(1)) ?? [];
             const title = newTaskTitle.replace(/\s*#\S+/g, "").trim();
+            if (!title) {
+              setTaskCreateError("Give the task a title before adding it.");
+              return;
+            }
+            taskSubmitRef.current = true;
+            setTaskSubmitting(true);
+            setTaskCreateError(null);
             startTransition(async () => {
-              await createTask({
-                title,
-                tags: tags.length ? tags : ["general"],
-                effort: "small",
-                dueDate: null,
-              });
-              setNewTaskTitle("");
+              try {
+                await createTask({
+                  title,
+                  tags: tags.length ? tags : ["general"],
+                  effort: "small",
+                  dueDate: null,
+                });
+                setNewTaskTitle("");
+              } catch (error) {
+                setTaskCreateError(
+                  error instanceof Error && error.message
+                    ? error.message
+                    : "Could not create the task. Try again.",
+                );
+              } finally {
+                taskSubmitRef.current = false;
+                setTaskSubmitting(false);
+              }
             });
           }}
         >
@@ -628,11 +749,16 @@ export function PlayerBoard(props: PlayerBoardProps) {
           />
           <button
             type="submit"
-            disabled={!newTaskTitle.trim()}
+            disabled={taskSubmitting || !newTaskTitle.trim()}
             className={buttonVariants({ size: "sm" })}
           >
             <Target aria-hidden className="size-3.5" /> Add task
           </button>
+          {taskCreateError ? (
+            <p role="alert" className="basis-full text-sm text-destructive">
+              {taskCreateError}
+            </p>
+          ) : null}
         </form>
       </section>
     </main>

@@ -547,6 +547,52 @@ describe("queued replay", () => {
     });
     expect((await view()).state.tasks[0].completedAt).toBeNull();
   });
+
+  test("an older queuedAt cannot bypass the server correction-window lock", async () => {
+    // Habit exists from Sep 20; at Sep 24 the editable window is
+    // Sep 22..24, so a Sep 21 edit queued on Sep 21 ("when it was legal")
+    // must still reject when replayed now — the lock is server-side by
+    // local date, never by client timestamp.
+    setSystemTime("2026-09-20T15:00:00.000Z");
+    signInAs(newPlayerId());
+    const habit = await actions.createHabit({
+      title: "Run",
+      tags: ["fitness"],
+      effort: "small",
+      schedule: { kind: "daily" },
+    });
+    setSystemTime(NOW);
+
+    const queuedWhenLegal = "2026-09-21T10:00:00.000Z";
+    await expect(
+      actions.setOccurrence({
+        habitId: habit.id,
+        date: "2026-09-21",
+        metCount: 1,
+        queuedAt: queuedWhenLegal,
+      }),
+    ).rejects.toThrow(/correction window/i);
+    await expect(
+      actions.setRest({
+        habitId: habit.id,
+        date: "2026-09-21",
+        queuedAt: queuedWhenLegal,
+      }),
+    ).rejects.toThrow(/correction window/i);
+
+    // The same older queuedAt inside the window applies normally, proving
+    // the rejection above is the date lock, not queuedAt handling.
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: YESTERDAY,
+      metCount: 1,
+      queuedAt: queuedWhenLegal,
+    });
+    const current = await view();
+    expect(
+      current.state.occurrences.filter((o) => o.habitId === habit.id),
+    ).toEqual([expect.objectContaining({ date: YESTERDAY, metCount: 1 })]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -754,6 +800,61 @@ describe("habit editing and archiving", () => {
       evidence: { met: 2, total: 2 },
     });
   });
+
+  test("weekly XP pays once per distinct logged day and never twice for the same day", async () => {
+    setSystemTime("2026-09-14T15:00:00.000Z");
+    signInAs(newPlayerId());
+    const habit = await actions.createHabit({
+      title: "Gym",
+      tags: ["fitness"],
+      effort: "medium",
+      schedule: { kind: "times-per-week", count: 2 },
+    });
+    expect((await view()).xp).toBe(0);
+
+    // First actual completion (Sep 14): one medium award.
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: "2026-09-14",
+      metCount: 1,
+    });
+    expect((await view()).xp).toBe(10);
+    // Correction of the same day — even away to a miss and back — never
+    // pays a second award for that day (XP is permanent and once-only).
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: "2026-09-14",
+      metCount: 1,
+    });
+    expect((await view()).xp).toBe(10);
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: "2026-09-14",
+      metCount: 0,
+    });
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: "2026-09-14",
+      metCount: 1,
+    });
+    expect((await view()).xp).toBe(10);
+
+    // A second distinct logged day is a second actual completion: the
+    // second once-only award, again without same-day doubling.
+    setSystemTime("2026-09-16T15:00:00.000Z");
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: "2026-09-16",
+      metCount: 1,
+    });
+    expect((await view()).xp).toBe(20);
+    await actions.setOccurrence({
+      habitId: habit.id,
+      date: "2026-09-16",
+      metCount: 1,
+    });
+    expect((await view()).xp).toBe(20);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -776,6 +877,81 @@ describe("profile settings", () => {
     expect(current.timezone).toBe("Asia/Singapore");
     expect(current.weekStart).toBe(0);
     expect(current.theme).toBe("dark");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// One-shot setup (completeSetup): upfront validation + no orphan goals
+// ---------------------------------------------------------------------------
+
+describe("completeSetup", () => {
+  test("creates a goal and daily habit in an active campaign with normalized tags in one call", async () => {
+    signInAs(newPlayerId());
+    const campaign = await actions.createCampaign({
+      title: "Autumn push",
+      lengthDays: 30,
+    });
+
+    const created = await actions.completeSetup({
+      goalTitle: "  Run a 10K  ",
+      tags: [" Fitness ", "RUN", "fitness"],
+      campaignId: campaign.id,
+      action: { kind: "habit", title: "  Morning run  " },
+    });
+
+    expect(created.goal).toMatchObject({
+      title: "Run a 10K",
+      watchedTags: ["fitness", "run"],
+      campaignId: campaign.id,
+      createdAt: TODAY,
+    });
+    if (!("habit" in created) || !created.habit) {
+      throw new Error("Expected completeSetup to return a habit");
+    }
+    expect(created.habit).toMatchObject({
+      title: "Morning run",
+      tags: ["fitness", "run"],
+      effort: "medium",
+      schedule: { kind: "daily" },
+      scheduleHistory: [{ from: TODAY, schedule: { kind: "daily" } }],
+      createdAt: TODAY,
+    });
+
+    const goalRows = await db.select().from(schema.goals);
+    const habitRows = await db.select().from(schema.habits);
+    expect(goalRows).toHaveLength(1);
+    expect(goalRows[0].campaignId).toBe(campaign.id);
+    expect(habitRows).toHaveLength(1);
+    expect(habitRows[0].id).toBe(created.habit.id);
+
+    const current = await view();
+    expect(current.state.goals.map((g) => g.campaignId)).toEqual([campaign.id]);
+    expect(current.state.habits.map((h) => h.title)).toEqual(["Morning run"]);
+  });
+
+  test("rejects an action title over 200 chars upfront and leaves no orphan goal", async () => {
+    const userId = newPlayerId();
+    signInAs(userId);
+    const campaign = await actions.createCampaign({
+      title: "Autumn push",
+      lengthDays: 30,
+    });
+
+    await expect(
+      actions.completeSetup({
+        goalTitle: "Run a 10K",
+        tags: ["fitness"],
+        campaignId: campaign.id,
+        action: { kind: "habit", title: "a".repeat(201) },
+      }),
+    ).rejects.toThrow(/200 characters or fewer/i);
+
+    expect(await db.select().from(schema.goals)).toEqual([]);
+    expect(await db.select().from(schema.habits)).toEqual([]);
+    expect(await db.select().from(schema.tasks)).toEqual([]);
+    const current = await view();
+    expect(current.state.goals).toEqual([]);
+    expect(current.state.habits).toEqual([]);
   });
 });
 

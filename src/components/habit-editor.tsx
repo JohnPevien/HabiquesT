@@ -7,7 +7,7 @@
 // keep their original credit. Archiving removes the habit from the plan
 // while its history stays in Momentum and the calendar.
 
-import { useId, useState, useTransition } from "react";
+import { useEffect, useId, useRef, useState, useTransition } from "react";
 import { Archive, Pencil } from "lucide-react";
 
 import { archiveHabit, updateHabit } from "@/app/actions";
@@ -72,11 +72,21 @@ function clampCount(value: string, min: number, max: number): number | null {
   return Math.min(max, Math.max(min, parsed));
 }
 
-export function HabitEditor({ habit }: { habit: Habit }) {
+export function HabitEditor({
+  habit,
+  onArchived,
+}: {
+  habit: Habit;
+  onArchived?: (habitTitle: string) => void;
+}) {
   const [, startTransition] = useTransition();
   const uid = useId().replace(/:/g, "");
   const [editing, setEditing] = useState(false);
   const [archived, setArchived] = useState(false);
+  const [confirmingArchive, setConfirmingArchive] = useState(false);
+  const archiveButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelArchiveRef = useRef<HTMLButtonElement>(null);
+  const archivedStatusRef = useRef<HTMLParagraphElement>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -102,9 +112,36 @@ export function HabitEditor({ habit }: { habit: Habit }) {
       : "1",
   );
 
+  // Archive confirmation: focus Cancel on open so the safe action is the
+  // default; after a confirmed archive, focus the status line (the editor
+  // itself is about to leave the plan) so focus is never dropped.
+  useEffect(() => {
+    if (confirmingArchive) cancelArchiveRef.current?.focus();
+  }, [confirmingArchive]);
+
+  useEffect(() => {
+    if (archived) archivedStatusRef.current?.focus();
+  }, [archived]);
+
   // Archived habits leave the plan; the board filters them out, and this
   // guard keeps a stale render from offering an editor for one.
-  if (habit.archivedAt || archived) return null;
+  if (habit.archivedAt) return null;
+
+  if (archived) {
+    return (
+      <div className="rounded-xl border bg-card p-3">
+        <p
+          ref={archivedStatusRef}
+          tabIndex={-1}
+          role="status"
+          className="text-sm outline-none"
+        >
+          {habit.title} archived. Its history stays in Momentum and the
+          calendar.
+        </p>
+      </div>
+    );
+  }
 
   function resetFields() {
     setTitle(habit.title);
@@ -174,13 +211,25 @@ export function HabitEditor({ habit }: { habit: Habit }) {
     });
   }
 
-  function archive() {
+  function cancelArchive() {
+    setConfirmingArchive(false);
+    // The trigger stays mounted while confirming, so focus can go straight
+    // back to it as the panel closes.
+    archiveButtonRef.current?.focus();
+  }
+
+  function confirmArchive() {
     setError(null);
     setStatus(null);
     startTransition(async () => {
       try {
         await archiveHabit({ habitId: habit.id });
-        setArchived(true);
+        setConfirmingArchive(false);
+        if (onArchived) {
+          onArchived(habit.title);
+        } else {
+          setArchived(true);
+        }
       } catch (err) {
         setError(
           err instanceof Error ? err.message : "Habit could not be archived.",
@@ -207,6 +256,7 @@ export function HabitEditor({ habit }: { habit: Habit }) {
             variant="outline"
             size="sm"
             onPress={() => {
+              setConfirmingArchive(false);
               resetFields();
               setStatus(null);
               setEditing(true);
@@ -215,10 +265,11 @@ export function HabitEditor({ habit }: { habit: Habit }) {
             <Pencil aria-hidden className="size-3.5" /> Edit
           </Button>
           <Button
+            ref={archiveButtonRef}
             aria-label={`Archive ${habit.title}`}
             variant="ghost"
             size="sm"
-            onPress={archive}
+            onPress={() => setConfirmingArchive(true)}
           >
             <Archive aria-hidden className="size-3.5" /> Archive
           </Button>
@@ -227,6 +278,38 @@ export function HabitEditor({ habit }: { habit: Habit }) {
           Archiving removes this habit from your plan. Its history stays in
           Momentum and the calendar.
         </p>
+        {confirmingArchive ? (
+          <div
+            role="group"
+            aria-label={`Confirm archiving ${habit.title}`}
+            className="mt-3 space-y-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3"
+          >
+            <p className="text-sm font-medium">Archive {habit.title}?</p>
+            <p className="text-xs text-muted-foreground">
+              This removes it from today&apos;s plan and stops it being
+              scheduled. Its history stays in Momentum and the calendar. This
+              can&apos;t be undone in the app.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                ref={cancelArchiveRef}
+                variant="outline"
+                size="sm"
+                onPress={cancelArchive}
+              >
+                Cancel
+              </Button>
+              <Button
+                aria-label={`Confirm archive ${habit.title}`}
+                variant="destructive"
+                size="sm"
+                onPress={confirmArchive}
+              >
+                <Archive aria-hidden className="size-3.5" /> Archive habit
+              </Button>
+            </div>
+          </div>
+        ) : null}
         {status ? (
           <p role="status" className="mt-1.5 text-xs text-primary">
             {status}
@@ -384,7 +467,8 @@ export function HabitEditor({ habit }: { habit: Habit }) {
       ) : null}
 
       <p className="text-xs text-muted-foreground">
-        Schedule changes apply from today. Past days keep their original credit.
+        Schedule changes apply from tomorrow if today is already recorded —
+        otherwise from today. Past days keep their original credit.
       </p>
 
       {error ? (

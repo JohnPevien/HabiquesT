@@ -127,4 +127,21 @@ describe("SignInPage email magic link", () => {
     });
     expect(mocks.magicLink).not.toHaveBeenCalled();
   });
+
+  test("a thrown Google failure alerts and does not leave the button pending", async () => {
+    const user = userEvent.setup();
+    mocks.social.mockRejectedValueOnce(new Error("popup blocked"));
+    render(<SignInPage />);
+
+    await user.click(
+      screen.getByRole("button", { name: /continue with google/i }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Google sign-in failed. Try again.",
+    );
+    expect(
+      screen.getByRole("button", { name: /continue with google/i }),
+    ).toBeEnabled();
+  });
 });
