@@ -15,6 +15,7 @@ import {
   totalStoredXp,
   validateDayKey,
   validateEffort,
+  validateId,
   validateMetric,
   validateSchedule,
   validateTimezone,
@@ -40,6 +41,18 @@ describe("tag and title validation", () => {
     expect(validateTitle("  Morning run ")).toBe("Morning run");
     expect(() => validateTitle("   ")).toThrow(/title/i);
     expect(() => validateTitle(42)).toThrow();
+  });
+
+  test("validateId trims non-empty strings and rejects blank or non-string ids", () => {
+    expect(validateId("  camp-123  ")).toBe("camp-123");
+    expect(validateId("camp-123")).toBe("camp-123");
+
+    for (const bad of ["", "   ", 123, { id: "camp-123" }, undefined]) {
+      expect(() => validateId(bad)).toThrow("ID must be a non-empty string");
+      expect(() => validateId(bad, "Campaign id")).toThrow(
+        "Campaign id must be a non-empty string",
+      );
+    }
   });
 });
 

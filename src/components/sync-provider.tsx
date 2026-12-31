@@ -251,10 +251,15 @@ export function SyncProvider({
         // Player switched mid-flight: results belong to the previous
         // player's persisted queue; do not apply them to the new queue.
         if (store.getPlayerId() !== playerAtStart) return;
-        const addedDuring = store
-          .getState()
-          .entries.filter((e) => !snapshotIds.has(e.id));
-        const next = [...result.remaining, ...addedDuring];
+        const currentEntries = store.getState().entries;
+        const currentIds = new Set(currentEntries.map((e) => e.id));
+        const remainingStillPresent = result.remaining.filter((e) =>
+          currentIds.has(e.id),
+        );
+        const addedDuring = currentEntries.filter(
+          (e) => !snapshotIds.has(e.id),
+        );
+        const next = [...remainingStillPresent, ...addedDuring];
         store.setEntries(next);
         persist(next);
         const nextIds = new Set(next.map((e) => e.id));
@@ -272,11 +277,14 @@ export function SyncProvider({
               (nextIds.has(e.entryId) &&
                 !doneTargets.has(queueTargetKey(e.action))),
           );
-        if (result.errors.length > 0) {
+        const activeErrors = result.errors.filter((err) =>
+          currentIds.has(err.entryId),
+        );
+        if (activeErrors.length > 0) {
           const byId = new Map<string, QueueEntry>(
             snapshot.map((e) => [e.id, e]),
           );
-          const failures = result.errors.map((err) => ({
+          const failures = activeErrors.map((err) => ({
             entryId: err.entryId,
             message: err.message,
             action: byId.get(err.entryId)?.action ?? null,

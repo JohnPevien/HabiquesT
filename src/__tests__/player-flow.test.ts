@@ -673,6 +673,65 @@ describe("goals and campaigns", () => {
       current.state.campaigns.find((c) => c.id === campaign.id)?.status,
     ).toBe("archived");
   });
+
+  test("updateGoal rejects an invalid campaignId cleanly before touching goals or campaigns", async () => {
+    const userId = newPlayerId();
+    signInAs(userId);
+    await view(); // lazily create the profile first
+    const goal = await actions.createGoal({
+      title: "Run a 10K",
+      watchedTags: ["fitness"],
+    });
+
+    const updateSpy = vi.spyOn(db, "update");
+    try {
+      for (const bad of [
+        "",
+        123 as unknown as string,
+        undefined as unknown as string,
+      ]) {
+        await expect(
+          actions.updateGoal({
+            goalId: goal.id,
+            title: "Changed title",
+            watchedTags: ["reading"],
+            metric: null,
+            targetDate: null,
+            campaignId: bad,
+          }),
+        ).rejects.toThrow("Campaign id must be a non-empty string");
+      }
+
+      // Even for a nonexistent goal id, campaignId validation fires before
+      // the goal SELECT (which would otherwise throw "Goal not found").
+      await expect(
+        actions.updateGoal({
+          goalId: "missing-goal",
+          title: "Changed title",
+          watchedTags: [],
+          metric: null,
+          targetDate: null,
+          campaignId: "",
+        }),
+      ).rejects.toThrow("Campaign id must be a non-empty string");
+
+      expect(updateSpy).not.toHaveBeenCalled();
+    } finally {
+      updateSpy.mockRestore();
+    }
+
+    const stored = await db
+      .select()
+      .from(schema.goals)
+      .where(eq(schema.goals.userId, userId));
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      id: goal.id,
+      title: "Run a 10K",
+      watchedTags: ["fitness"],
+      campaignId: null,
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

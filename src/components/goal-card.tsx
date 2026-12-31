@@ -237,7 +237,9 @@ export function GoalCard({
 
       {goal.score === null ? (
         <p className="mt-3 text-sm text-muted-foreground">
-          No score yet — schedule actions to begin.
+          {goal.achievedAt
+            ? "Goal achieved — no further periods required."
+            : "No score yet — schedule actions to begin."}
         </p>
       ) : goal.restartRecommended ? (
         <div className="mt-3 flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2">

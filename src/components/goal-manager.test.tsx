@@ -174,6 +174,34 @@ describe("GoalManager rendering", () => {
     expect(screen.getAllByText(/No score yet/).length).toBeGreaterThan(0);
   });
 
+  test("an achieved goal with score null shows the achieved note and not No score yet", () => {
+    render(
+      <GoalManager
+        goals={[
+          {
+            ...GOALS[0],
+            id: "goal-achieved-no-score",
+            title: "Finish the course",
+            achievedAt: "2026-06-10T09:00:00.000Z",
+            score: null,
+            met: 0,
+            total: 0,
+            paceStatus: null,
+          },
+        ]}
+        campaigns={CAMPAIGNS}
+        todayKey={TODAY}
+        mode={MODES.rpg}
+      />,
+    );
+
+    const card = goalCard("Finish the course");
+    expect(
+      card.getByText("Goal achieved — no further periods required."),
+    ).toBeInTheDocument();
+    expect(card.queryByText(/No score yet/)).not.toBeInTheDocument();
+  });
+
   test("lists campaigns with countdown and status; ended/archived are read-only", () => {
     renderManager();
     const active = campaignCard("Spring Push");

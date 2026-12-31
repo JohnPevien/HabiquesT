@@ -30,6 +30,7 @@ import {
   validateDayKey,
   validateDisplayName,
   validateEffort,
+  validateId,
   validateMetric,
   validateMode,
   validateSchedule,
@@ -302,8 +303,12 @@ export async function createGoal(input: {
       ? validateDayKey(input.targetDate)
       : undefined;
   const today = todayIn(timezone);
-  if (input.campaignId) {
-    const campaign = await loadOwnedCampaign(userId, input.campaignId);
+  const campaignId =
+    input.campaignId !== undefined
+      ? validateId(input.campaignId, "Campaign id")
+      : undefined;
+  if (campaignId !== undefined) {
+    const campaign = await loadOwnedCampaign(userId, campaignId);
     assertCampaignJoinable(campaign, today);
   }
   const [row] = await db
@@ -314,7 +319,7 @@ export async function createGoal(input: {
       watchedTags,
       ...(metric ? { metric } : {}),
       ...(targetDate ? { targetDate } : {}),
-      ...(input.campaignId ? { campaignId: input.campaignId } : {}),
+      ...(campaignId !== undefined ? { campaignId } : {}),
       createdAt: today,
     })
     .returning();
@@ -337,6 +342,11 @@ export async function updateGoal(input: {
   campaignId: string | null;
 }) {
   const { userId, timezone } = await actingAs();
+  let campaignId: string | null = null;
+  if (input.campaignId !== null) {
+    campaignId = validateId(input.campaignId, "Campaign id");
+  }
+
   const [goal] = await db
     .select()
     .from(goals)
@@ -349,13 +359,9 @@ export async function updateGoal(input: {
   const targetDate =
     input.targetDate === null ? null : validateDayKey(input.targetDate);
 
-  let campaignId: string | null = null;
-  if (input.campaignId !== null) {
-    campaignId = input.campaignId;
-    if (campaignId !== goal.campaignId) {
-      const campaign = await loadOwnedCampaign(userId, campaignId);
-      assertCampaignJoinable(campaign, todayIn(timezone));
-    }
+  if (campaignId !== null && campaignId !== goal.campaignId) {
+    const campaign = await loadOwnedCampaign(userId, campaignId);
+    assertCampaignJoinable(campaign, todayIn(timezone));
   }
 
   await db
@@ -760,8 +766,12 @@ export async function completeSetup(input: {
   const goalTitle = validateTitle(input.goalTitle, "Goal title");
   const tags = normalizeTags(input.tags ?? []);
   const today = todayIn(timezone);
-  if (input.campaignId) {
-    const campaign = await loadOwnedCampaign(userId, input.campaignId);
+  const campaignId =
+    input.campaignId !== undefined
+      ? validateId(input.campaignId, "Campaign id")
+      : undefined;
+  if (campaignId !== undefined) {
+    const campaign = await loadOwnedCampaign(userId, campaignId);
     assertCampaignJoinable(campaign, today);
   }
 
@@ -798,7 +808,7 @@ export async function completeSetup(input: {
       userId,
       title: goalTitle,
       watchedTags: tags,
-      ...(input.campaignId ? { campaignId: input.campaignId } : {}),
+      ...(campaignId !== undefined ? { campaignId } : {}),
       createdAt: today,
     })
     .returning();

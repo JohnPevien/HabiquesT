@@ -42,6 +42,14 @@ export function normalizeTags(raw: unknown): string[] {
   return tags;
 }
 
+/** Trimmed, non-empty id string. */
+export function validateId(raw: unknown, label = "ID"): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return raw.trim();
+}
+
 /** Trimmed, non-empty title (or display name) within a sane length cap. */
 export function validateTitle(raw: unknown, label = "Title"): string {
   if (typeof raw !== "string" || raw.trim().length === 0) {

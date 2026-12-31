@@ -1,5 +1,5 @@
 import { renderToString } from "react-dom/server";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -405,6 +405,47 @@ describe("SyncProvider offline queue (#7)", () => {
 
     renderProvider();
     expect(await screen.findByText(/waiting to sync/)).toBeVisible();
+  });
+
+  test("discarding a failed entry while its retry is in flight does not resurrect it or its error", async () => {
+    const user = userEvent.setup();
+    setOnline(false);
+    mockedSetOccurrence.mockRejectedValueOnce(new Error("A1 locked day"));
+    renderProvider();
+
+    // A1 fails once so its Discard button is visible.
+    await user.click(screen.getByRole("button", { name: "Queue occurrence" }));
+    fireConnectivity(true);
+    expect(await screen.findByRole("alert")).toHaveTextContent("A1 locked day");
+
+    // Sync now starts a retry for A1 that stays in flight on a deferred promise.
+    let rejectInFlight!: (reason: unknown) => void;
+    const inFlight = new Promise<void>((_, reject) => {
+      rejectInFlight = reject;
+    });
+    mockedSetOccurrence.mockImplementationOnce(() => inFlight);
+    await user.click(screen.getByRole("button", { name: "Sync now" }));
+    await waitFor(() => expect(mockedSetOccurrence).toHaveBeenCalledTimes(2));
+
+    // Discard A1 while that flush is still in flight.
+    await user.click(
+      screen.getByRole("button", { name: /discard failed change/i }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("pending in context: 0")).toBeInTheDocument();
+
+    // Reject the in-flight retry: A1 must not come back in state, storage, or alerts.
+    await act(async () => {
+      rejectInFlight(new Error("A1 rejected late"));
+      await inFlight.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(mockedSetOccurrence).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("pending in context: 0")).toBeInTheDocument();
+    expect(screen.queryByText(/waiting to sync/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(localStorage.getItem("habiquest-offline-queue:player-a")).toBe("[]");
   });
 
   test("a superseding action succeeding clears the stale error of the coalesced entry", async () => {
