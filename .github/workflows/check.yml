@@ -1,0 +1,97 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Format, lint, typecheck, test, build, e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: "true"
+      # Dummy, isolated env for the signed-out build only. These values
+      # are placeholders, never production credentials: the root page is
+      # force-dynamic, so the build never queries DATABASE_URL. At
+      # runtime the signed-out home still asks the auth origin for a
+      # session (get-session); with this unreachable dummy upstream
+      # that request simply comes back signed-out. Signed-in e2e stays
+      # opt-in via a local storage state (see e2e/signed-in.spec.ts).
+      DATABASE_URL: "postgresql://dummy:dummy@127.0.0.1:5432/habiquest_ci_dummy"
+      NEON_AUTH_BASE_URL: "https://example.invalid/neondb/auth"
+      NEON_AUTH_COOKIE_SECRET: "ci-dummy-cookie-secret-not-for-production-do-not-use"
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install pnpm (version from packageManager)
+        uses: pnpm/action-setup@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache Next.js build
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.next/cache
+          key: ${{ runner.os }}-nextjs-${{ hashFiles('pnpm-lock.yaml') }}-${{ hashFiles('**/*.ts', '**/*.tsx') }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-${{ hashFiles('pnpm-lock.yaml') }}-
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test:run
+
+      - name: Build (signed-out, dummy env)
+        run: pnpm build
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install Playwright browsers
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
+
+      # E2E_PREBUILT=1: the build above is reused, so Playwright only
+      # starts the app (see playwright.config.ts) — one build per run.
+      - name: Playwright e2e (axe included, all engines)
+        run: pnpm exec playwright test
+        env:
+          E2E_PREBUILT: "1"
+          E2E_PORT: "3100"
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+          if-no-files-found: ignore

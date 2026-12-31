@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
 
 /**
  * Automated accessibility scanning with axe-core.
@@ -16,58 +17,51 @@ import { expect, test } from "@playwright/test";
  * @see https://github.com/dequelabs/axe-core
  */
 
+async function expectNoAxeViolations(page: Page, label: string) {
+  const results = await new AxeBuilder({ page }).analyze();
+
+  // On failure, Playwright will show the diff. Also log a human-readable
+  // report so the terminal output is actionable without opening the HTML report.
+  if (results.violations.length > 0) {
+    const report = results.violations
+      .map((v) => {
+        const nodes = v.nodes
+          .map((n) => `  - ${n.target.join(", ")} → ${n.failureSummary}`)
+          .join("\n");
+        return `[${v.impact}] ${v.id}: ${v.description}\n  Help: ${v.helpUrl}\n${nodes}`;
+      })
+      .join("\n\n");
+
+    await test.info().attach("axe-violations", {
+      body: JSON.stringify(results.violations, null, 2),
+      contentType: "application/json",
+    });
+    console.error(
+      `\n${results.violations.length} accessibility violation(s) found on ${label}:\n\n${report}\n`,
+    );
+  }
+
+  expect(results.violations).toEqual([]);
+}
+
 test.describe("@a11y accessibility", () => {
   test("homepage has no detectable accessibility violations", async ({
     page,
   }) => {
     await page.goto("/");
 
-    const results = await new AxeBuilder({ page }).analyze();
-
-    // On failure, Playwright will show the diff. Also log a human-readable
-    // report so the terminal output is actionable without opening the HTML report.
-    if (results.violations.length > 0) {
-      const report = results.violations
-        .map((v) => {
-          const nodes = v.nodes
-            .map((n) => `  - ${n.target.join(", ")} → ${n.failureSummary}`)
-            .join("\n");
-          return `[${v.impact}] ${v.id}: ${v.description}\n  Help: ${v.helpUrl}\n${nodes}`;
-        })
-        .join("\n\n");
-
-      // Attach to Playwright report and log to stdout
-      await test.info().attach("axe-violations", {
-        body: JSON.stringify(results.violations, null, 2),
-        contentType: "application/json",
-      });
-      console.error(
-        `\n${results.violations.length} accessibility violation(s) found:\n\n${report}\n`,
-      );
-    }
-
-    expect(results.violations).toEqual([]);
+    await expect(page.getByRole("main")).toBeVisible();
+    await expectNoAxeViolations(page, "/");
   });
+
   test("sign-in page has no detectable accessibility violations", async ({
     page,
   }) => {
     await page.goto("/auth/sign-in");
 
-    const results = await new AxeBuilder({ page }).analyze();
-    if (results.violations.length > 0) {
-      const report = results.violations
-        .map((v) => {
-          const nodes = v.nodes
-            .map((n) => `  - ${n.target.join(", ")} → ${n.failureSummary}`)
-            .join("\n");
-          return `[${v.impact}] ${v.id}: ${v.description}\n  Help: ${v.helpUrl}\n${nodes}`;
-        })
-        .join("\n\n");
-      console.error(
-        `\n${results.violations.length} accessibility violation(s) found on /auth/sign-in:\n\n${report}\n`,
-      );
-    }
-
-    expect(results.violations).toEqual([]);
+    await expect(
+      page.getByRole("heading", { name: "Enter the game" }),
+    ).toBeVisible();
+    await expectNoAxeViolations(page, "/auth/sign-in");
   });
 });

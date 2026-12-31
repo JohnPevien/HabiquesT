@@ -6,20 +6,17 @@ import "server-only";
 import { desc, eq } from "drizzle-orm";
 
 import { db } from "@/db/client";
-import {
-  campaigns,
-  goals,
-  habits,
-  occurrences,
-  profiles,
-  tasks,
-} from "@/db/schema";
-import { currentUserId } from "@/db/guard";
+import { campaigns, goals, habits, occurrences, tasks } from "@/db/schema";
+import { currentUserId, ensureProfileForUser } from "@/db/guard";
+import { isCampaignEnded, totalStoredXp } from "@/lib/action-validation";
 import type { Effort, PlayerState, Schedule } from "@/lib/engine";
+import { localDayKey } from "@/lib/local-time";
 import { isModeId, type ModeId } from "@/lib/modes";
 
 export interface PlayerView {
   signedIn: boolean;
+  /** Verified player id, or null when signed out (level-up dedupe, ownership). */
+  playerId: string | null;
   timezone: string;
   weekStart: 0 | 1;
   mode: ModeId;
@@ -35,6 +32,7 @@ export async function loadPlayerView(): Promise<PlayerView> {
   if (!userId) {
     return {
       signedIn: false,
+      playerId: null,
       timezone: "UTC",
       weekStart: 1,
       mode: "rpg",
@@ -52,10 +50,10 @@ export async function loadPlayerView(): Promise<PlayerView> {
     };
   }
 
-  const [profile] = await db
-    .select()
-    .from(profiles)
-    .where(eq(profiles.userId, userId));
+  // Real lazy initialization: a signed-in player always has a profile row,
+  // so settings shown here are the persisted ones — never fabricated defaults.
+  const profile = await ensureProfileForUser(userId);
+  const todayKey = localDayKey(new Date(), profile.timezone);
   const [goalRows, habitRows, occRows, taskRows, campaignRows] =
     await Promise.all([
       db
@@ -98,6 +96,10 @@ export async function loadPlayerView(): Promise<PlayerView> {
       tags: (h.tags ?? []) as string[],
       effort: h.effort as Effort,
       schedule: h.schedule as Schedule,
+      ...(h.scheduleHistory && h.scheduleHistory.length > 0
+        ? { scheduleHistory: h.scheduleHistory }
+        : {}),
+      ...(h.archivedAt ? { archivedAt: h.archivedAt } : {}),
       createdAt: h.createdAt,
     })),
     occurrences: occRows.map((o) => ({
@@ -126,41 +128,44 @@ export async function loadPlayerView(): Promise<PlayerView> {
       lengthDays: c.lengthDays as 30 | 60 | 90,
       startAt: c.startAt,
       endAt: c.endAt,
-      status: c.status as "active" | "ended" | "archived",
+      // Derived read: a stored "active" row past its endAt date is ended.
+      status:
+        c.status === "archived"
+          ? "archived"
+          : isCampaignEnded(c, todayKey)
+            ? "ended"
+            : "active",
     })),
     xp: 0,
   };
 
-  // Total XP: every occurrence/task with xpAwarded contributes its effort value.
-  const effortXp = (e: Effort) =>
-    e === "small" ? 5 : e === "medium" ? 10 : 20;
-  let xp = 0;
-  for (const o of state.occurrences) {
-    if (o.xpAwarded && o.metCount !== null && o.metCount > 0 && !o.isRest) {
-      const habit = state.habits.find((h) => h.id === o.habitId);
-      if (habit) xp += effortXp(habit.effort);
-    }
-  }
-  for (const t of state.tasks) {
-    if (t.xpAwarded && t.completedAt) xp += effortXp(t.effort);
-  }
+  // Total XP from stored award points — permanent, so effort edits, rests
+  // and reopens cannot change what a past completion earned.
+  const xp = totalStoredXp({
+    habits: habitRows.map((h) => ({ id: h.id, effort: h.effort as Effort })),
+    occurrences: occRows,
+    tasks: taskRows.map((t) => ({
+      effort: t.effort as Effort,
+      xpAwarded: t.xpAwarded,
+      xpPoints: t.xpPoints,
+    })),
+  });
   state.xp = xp;
 
-  const mode = isModeId(profile?.mode ?? "rpg")
-    ? (profile!.mode as ModeId)
-    : "rpg";
+  const mode = isModeId(profile.mode) ? (profile.mode as ModeId) : "rpg";
 
   return {
     signedIn: true,
-    timezone: profile?.timezone ?? "UTC",
-    weekStart: (profile?.weekStart ?? 1) === 0 ? 0 : 1,
+    playerId: userId,
+    timezone: profile.timezone,
+    weekStart: profile.weekStart === 0 ? 0 : 1,
     mode,
     theme: (["system", "light", "dark"] as const).includes(
-      (profile?.theme ?? "system") as "system" | "light" | "dark",
+      profile.theme as "system" | "light" | "dark",
     )
-      ? (profile!.theme as "system" | "light" | "dark")
+      ? (profile.theme as "system" | "light" | "dark")
       : "system",
-    displayName: profile?.displayName ?? "Player",
+    displayName: profile.displayName,
     state,
     xp,
   };

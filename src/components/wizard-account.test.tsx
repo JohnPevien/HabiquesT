@@ -7,6 +7,7 @@ import { SetupWizard } from "@/components/setup-wizard";
 
 // Server actions become no-ops in tests — the components' own logic is the target.
 vi.mock("@/app/actions", () => ({
+  completeSetup: vi.fn(async () => undefined),
   createCampaign: vi.fn(async () => undefined),
   createGoal: vi.fn(async () => undefined),
   createHabit: vi.fn(async () => undefined),
