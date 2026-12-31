@@ -306,8 +306,17 @@ export function SyncProvider({
           return;
         }
         store.setErrors(retainedErrors);
-        if (addedDuring.length === 0) return;
-        // Writes queued during the flush: loop to coalesce and dispatch them.
+        const discardedDuring =
+          remainingStillPresent.length < result.remaining.length;
+        if (
+          next.length === 0 ||
+          (addedDuring.length === 0 && !discardedDuring)
+        ) {
+          return;
+        }
+        // Loop to coalesce and dispatch writes added during the flush, or to
+        // flush undispatched tail entries when a failing entry was discarded
+        // mid-flight (its discard-time flushNow joined this in-flight run).
       }
     },
     [persist, store],

@@ -448,6 +448,66 @@ describe("SyncProvider offline queue (#7)", () => {
     expect(localStorage.getItem("habiquest-offline-queue:player-a")).toBe("[]");
   });
 
+  test("discarding A1 while its retry is in flight still flushes queued A2 when the retry rejects", async () => {
+    const user = userEvent.setup();
+    setOnline(false);
+    mockedSetOccurrence.mockRejectedValueOnce(new Error("A1 locked day"));
+    renderProvider();
+
+    // A1 (occurrence) and A2 (complete task on t1) target different records.
+    await user.click(screen.getByRole("button", { name: "Queue occurrence" }));
+    await user.click(
+      screen.getByRole("button", { name: "Queue complete task" }),
+    );
+    expect(screen.getByText("pending in context: 2")).toBeInTheDocument();
+
+    // Initial flush fails on A1, leaving Discard visible and A2 wedged behind it.
+    fireConnectivity(true);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("A1 locked day");
+    expect(
+      screen.getByRole("button", { name: /discard failed change/i }),
+    ).toBeVisible();
+    expect(mockedCompleteTask).not.toHaveBeenCalled();
+
+    // Sync now starts an A1 retry that stays in flight on a deferred promise.
+    let rejectRetry!: (reason: unknown) => void;
+    const retryPromise = new Promise<void>((_, reject) => {
+      rejectRetry = reject;
+    });
+    mockedSetOccurrence.mockImplementationOnce(() => retryPromise);
+    await user.click(screen.getByRole("button", { name: "Sync now" }));
+    await waitFor(() => expect(mockedSetOccurrence).toHaveBeenCalledTimes(2));
+    expect(mockedCompleteTask).not.toHaveBeenCalled();
+
+    // Discard A1 mid-flight: A1 leaves the queue, A2 is the only pending entry.
+    await user.click(
+      screen.getByRole("button", { name: /discard failed change/i }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("pending in context: 1")).toBeInTheDocument();
+
+    // Reject the in-flight retry: A1 stays gone and A2 flushes automatically.
+    await act(async () => {
+      rejectRetry(new Error("A1 rejected late"));
+      await retryPromise.catch(() => {});
+    });
+
+    await waitFor(() => expect(mockedCompleteTask).toHaveBeenCalledTimes(1));
+    expect(mockedCompleteTask).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: "t1", queuedAt: expect.any(String) }),
+    );
+    expect(mockedSetOccurrence).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(screen.getByText("pending in context: 0")).toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(/waiting to sync/)).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(localStorage.getItem("habiquest-offline-queue:player-a")).toBe("[]");
+  });
+
   test("a superseding action succeeding clears the stale error of the coalesced entry", async () => {
     const user = userEvent.setup();
     mockedSetOccurrence.mockRejectedValueOnce(new Error("locked day"));
